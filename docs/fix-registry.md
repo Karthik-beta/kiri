@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1561 Builder: fetch base images through the proxy `docker pull` uses (unreleased)
+- Fixes: #1531 (Kiri's BuildKit builder got the proxy only with "Pass to containers" on, so behind a proxy `docker pull` worked and `docker build` timed out on the base image; the builder now gets it at each start, with Kiri's mirror in `NO_PROXY`, and an idle one restarts at the next build when the proxy has changed)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/proxy.rs::the_builder_gets_the_proxy_pulls_use_when_it_can_reach_it`
+
 ### #1329 Guest: retire stalled half-closed relays before the relay worker runs out of descriptors (unreleased)
 - Fixes: no issue (the VM's relay worker retired a TCP/vsock relay only when its peer sent its own FIN, so a client that ACKed our FIN but kept its socket open left two descriptors held in FIN_WAIT2 each; with the inherited 1024 soft limit spent, accepting an egress connection and failing to dial the host closed the client and reset every outbound TCP connection in the VM. A half-closed relay idle for 60s is now retired, the worker raises its soft limit to the hard one, and a session cap keeps new clients in the backlog)
 - Caused: none known
