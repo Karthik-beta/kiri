@@ -7283,6 +7283,7 @@ impl Engine {
             spec.mounts.extend(gpu_edits.mounts.iter().cloned());
             super::gpu::merge_env(&mut spec.env, &gpu_edits);
         }
+        super::builder::add_proxy(self, &id, &mut spec.env);
         if let Some(c) = self.lock().containers.get_mut(&id) {
             c.runtime_gpu = (!gpu_edits.is_empty()).then(|| gpu_edits.clone());
         }

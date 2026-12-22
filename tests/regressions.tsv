@@ -957,3 +957,4 @@ crates/kiri/src/daemon/gpu_bridge.rs::inference_server_probe_discovers_loopback_
 crates/kiri/src/dra_plugin.rs::dra_plugin_handles_registration_prepare_checkpoint_and_unprepare	#356	Built-in Kubernetes 1.37 DRA kubelet plugin must handle Registration, NodePrepareResources, atomic checkpoint reload, and NodeUnprepareResources
 crates/kiri/src/dra_plugin.rs::dra_manifest_parses_cleanly_as_valid_yaml_documents	#356	kiri gpu dra-manifest must emit valid multi-document Kubernetes DRA DeviceClass and ResourceSlice YAML without stripped indentation
 tests/ui/gpu.js	#356	Settings GPU tab must ship with macOS, Windows, and Linux parity and wire toggle, live GPU test, inference server detection, and DRA commands
+crates/kiri/src/daemon/proxy.rs::the_builder_gets_the_proxy_pulls_use_when_it_can_reach_it	#1531	Kiri's BuildKit builder got the proxy only with "pass to containers" on, so behind one docker pull worked and docker build timed out on the base image
