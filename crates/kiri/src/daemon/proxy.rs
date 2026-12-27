@@ -549,7 +549,8 @@ pub(super) fn builder_env(mirror: Option<&str>) -> Vec<String> {
     builder_env_for(effective(), mirror, host_loopback)
 }
 
-/// True when `u` points at a loopback host (with or without an explicit port).
+/// True when `u` points at a loopback host (with or without an explicit port),
+/// covering `localhost`, `127.0.0.0/8`, `::1`, and IPv4-mapped IPv6 loopback.
 fn is_loopback_proxy(u: &str) -> bool {
     if crate::hostrelay::loopback(u).is_some() {
         return true;
@@ -562,7 +563,16 @@ fn is_loopback_proxy(u: &str) -> bool {
     } else {
         hostport.split(':').next().unwrap_or(hostport)
     };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
 }
 
 /// Drop unreachable loopback proxies individually where containers can't reach
@@ -754,6 +764,8 @@ mod tests {
         assert!([".corp", "172.17.0.1:47391"].iter().all(|h| skip.split(',').any(|s| s == *h)), "{skip}");
         assert!(super::builder_env_for(on("http://127.0.0.1:7890"), None, false).is_empty());
         assert!(super::builder_env_for(on("http://127.0.0.1"), None, false).is_empty());
+        assert!(super::builder_env_for(on("http://127.0.0.2"), None, false).is_empty());
+        assert!(super::builder_env_for(on("http://[::ffff:127.0.0.1]"), None, false).is_empty());
         assert!(super::builder_env_for(on("http://localhost"), None, false).is_empty());
         assert!(super::builder_env_for(on("http://10.0.0.1:3128"), None, false).contains(&"HTTPS_PROXY=http://10.0.0.1:3128".to_owned()));
         // Mixed loopback HTTP + reachable HTTPS keeps the reachable HTTPS proxy when host_loopback is off.

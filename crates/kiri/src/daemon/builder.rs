@@ -537,10 +537,11 @@ static WRITTEN: std::sync::Mutex<Option<std::sync::Arc<Registries>>> = std::sync
 /// ([`add_proxy`]), so they are today's and never in `docker inspect`.
 static PROXY: Mutex<(Vec<String>, Option<String>)> = Mutex::new((Vec::new(), None));
 
-/// Ensure Kiri's local mirror stays in any container-provided `NO_PROXY` /
-/// `no_proxy` when a proxy is active, so BuildKit never routes mirror fetches
-/// through an external proxy.
-fn ensure_mirror_in_no_proxy(env: &mut [String], mirror: &str) {
+/// Ensure Kiri's local mirror is bypassed in `NO_PROXY` / `no_proxy` whenever
+/// any proxy variable is active on the builder, so BuildKit never routes local
+/// mirror fetches through an external proxy (even when buildx sets `HTTP_PROXY`
+/// alone with Kiri's daemon proxy disabled).
+fn ensure_mirror_in_no_proxy(env: &mut Vec<String>, mirror: &str) {
     let has_proxy = env.iter().any(|e| {
         e.split_once('=').is_some_and(|(k, v)| {
             !v.is_empty() && (k.eq_ignore_ascii_case("HTTP_PROXY") || k.eq_ignore_ascii_case("HTTPS_PROXY"))
@@ -549,17 +550,24 @@ fn ensure_mirror_in_no_proxy(env: &mut [String], mirror: &str) {
     if !has_proxy || mirror.is_empty() {
         return;
     }
+    let mut found_no_proxy = false;
     for entry in env.iter_mut() {
         if let Some((k, v)) = entry.split_once('=')
             && k.eq_ignore_ascii_case("NO_PROXY")
-            && !v.split(',').any(|s| s.trim() == mirror)
         {
-            if v.is_empty() {
-                *entry = format!("{k}={mirror}");
-            } else {
-                *entry = format!("{k}={v},{mirror}");
+            found_no_proxy = true;
+            if !v.split(',').any(|s| s.trim() == mirror) {
+                if v.is_empty() {
+                    *entry = format!("{k}={mirror}");
+                } else {
+                    *entry = format!("{k}={v},{mirror}");
+                }
             }
         }
+    }
+    if !found_no_proxy {
+        env.push(format!("NO_PROXY={mirror}"));
+        env.push(format!("no_proxy={mirror}"));
     }
 }
 
@@ -2138,6 +2146,15 @@ mod tests {
             assert!(
                 env_custom_np.contains(&"HTTPS_PROXY=http://10.9.9.9:1".to_owned()),
                 "{env_custom_np:?}"
+            );
+            // Explicit buildx HTTP_PROXY alone (with Kiri's proxy off) still gets mirror in NO_PROXY.
+            *PROXY.lock().unwrap_or_else(|e| e.into_inner()) = (Vec::new(), Some("172.17.0.1:47391".into()));
+            let mut env_buildx_only = vec!["HTTP_PROXY=http://10.0.0.1:3128".to_owned()];
+            add_proxy(&engine, id, &mut env_buildx_only);
+            assert!(
+                env_buildx_only.contains(&"NO_PROXY=172.17.0.1:47391".to_owned())
+                    && env_buildx_only.contains(&"no_proxy=172.17.0.1:47391".to_owned()),
+                "{env_buildx_only:?}"
             );
             engine.rename(id, "not-builder").unwrap();
             let mut env = given.clone();
