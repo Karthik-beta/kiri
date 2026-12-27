@@ -532,16 +532,47 @@ pub(super) fn builder_host_net(engine: &Engine, id: &str) -> bool {
 /// is treated as stale.
 static WRITTEN: std::sync::Mutex<Option<std::sync::Arc<Registries>>> = std::sync::Mutex::new(None);
 
-/// The proxy variables for the builder's next start, or those it runs with:
-/// set with its config. Merged in at each start ([`add_proxy`]), so they are
-/// today's and never in `docker inspect`.
-static PROXY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The proxy variables and mirror endpoint for the builder's next start, or
+/// those it runs with: set with its config. Merged in at each start
+/// ([`add_proxy`]), so they are today's and never in `docker inspect`.
+static PROXY: Mutex<(Vec<String>, Option<String>)> = Mutex::new((Vec::new(), None));
+
+/// Ensure Kiri's local mirror stays in any container-provided `NO_PROXY` /
+/// `no_proxy` when a proxy is active, so BuildKit never routes mirror fetches
+/// through an external proxy.
+fn ensure_mirror_in_no_proxy(env: &mut [String], mirror: &str) {
+    let has_proxy = env.iter().any(|e| {
+        e.split_once('=').is_some_and(|(k, v)| {
+            !v.is_empty() && (k.eq_ignore_ascii_case("HTTP_PROXY") || k.eq_ignore_ascii_case("HTTPS_PROXY"))
+        })
+    });
+    if !has_proxy || mirror.is_empty() {
+        return;
+    }
+    for entry in env.iter_mut() {
+        if let Some((k, v)) = entry.split_once('=')
+            && k.eq_ignore_ascii_case("NO_PROXY")
+            && !v.split(',').any(|s| s.trim() == mirror)
+        {
+            if v.is_empty() {
+                *entry = format!("{k}={mirror}");
+            } else {
+                *entry = format!("{k}={v},{mirror}");
+            }
+        }
+    }
+}
 
 /// From a container's start: Kiri's builder reaches registries through the
-/// proxy pulls use. Variables set on the container itself win.
+/// proxy pulls use. Variables set on the container itself win, while Kiri's
+/// mirror endpoint is always preserved in `NO_PROXY`.
 pub(super) fn add_proxy(engine: &Engine, id: &str, env: &mut Vec<String>) {
     if engine.with(id, |c| c.name == container_name()).unwrap_or(false) && container_is_pinned(engine, id) {
-        *env = super::buildports::step_env_with_proxy(env, PROXY.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let (proxy_env, mirror) = PROXY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        *env = super::buildports::step_env_with_proxy(env, proxy_env);
+        if let Some(m) = mirror.as_deref() {
+            ensure_mirror_in_no_proxy(env, m);
+        }
     }
 }
 
@@ -556,7 +587,8 @@ fn write_config(engine: &Engine, id: &str) -> Result<(), Error> {
     let names = super::mirror::registry_names(engine);
     let host_net = builder_host_net(engine, id);
     let current = Registries::now(engine, &names, host_net);
-    *PROXY.lock().unwrap_or_else(|e| e.into_inner()) = super::proxy::builder_env(current.endpoint.as_deref());
+    *PROXY.lock().unwrap_or_else(|e| e.into_inner()) =
+        (super::proxy::builder_env(current.endpoint.as_deref()), current.endpoint.clone());
     let toml = config_toml(current.cache_limit, &super::mirror::config_for(engine, &current.config, &names, host_net));
     let archive = tar(&[("buildkit/", None), ("buildkit/buildkitd.toml", Some(toml.as_bytes()))]);
     let written = copy_in(engine, id, "/etc", &mut io::Cursor::new(archive));
@@ -667,7 +699,8 @@ fn config_stale(engine: &Engine) -> bool {
 /// idle watch leaves the proxy out, since on a Mac asking for it runs `scutil`.
 fn stale_now(engine: &Engine) -> bool {
     let host_net = find(engine).is_some_and(|(id, _)| builder_host_net(engine, &id));
-    let proxy = super::proxy::builder_env(super::mirror::upload_endpoint(engine, host_net).as_deref());
+    let endpoint = super::mirror::upload_endpoint(engine, host_net);
+    let proxy = (super::proxy::builder_env(endpoint.as_deref()), endpoint);
     config_stale(engine) || *PROXY.lock().unwrap_or_else(|e| e.into_inner()) != proxy
 }
 
@@ -2062,18 +2095,56 @@ mod tests {
         let id = created["Id"].as_str().unwrap();
         assert!(builder_host_net(&engine, id), "builder container kept HostConfig.NetworkMode = host");
 
-        // Its start adds the proxy pulls use; what buildx set itself wins (#1531).
-        *PROXY.lock().unwrap_or_else(|e| e.into_inner()) = vec!["HTTP_PROXY=http://10.9.9.9:1".into(), "HTTPS_PROXY=http://10.9.9.9:1".into()];
-        let given = engine.with(id, |c| c.spec.env.clone()).unwrap();
-        let mut env = given.clone();
-        add_proxy(&engine, id, &mut env);
-        assert_eq!(env, [given.as_slice(), &["HTTPS_PROXY=http://10.9.9.9:1".to_owned()]].concat());
-        engine.rename(id, "not-builder").unwrap();
-        let mut env = given.clone();
-        add_proxy(&engine, id, &mut env);
-        assert_eq!(env, given, "only Kiri's builder gets it");
-        engine.rename(id, &name).unwrap();
-        PROXY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // Its start adds the proxy pulls use; what buildx set itself wins,
+        // while Kiri's mirror is still appended to an explicit NO_PROXY (#1531).
+        struct ResetProxy;
+        impl Drop for ResetProxy {
+            fn drop(&mut self) {
+                *PROXY.lock().unwrap_or_else(|e| e.into_inner()) = (Vec::new(), None);
+            }
+        }
+        {
+            let _ensure = ENSURE.lock().unwrap_or_else(|e| e.into_inner());
+            let _reset = ResetProxy;
+            *PROXY.lock().unwrap_or_else(|e| e.into_inner()) = (
+                vec![
+                    "HTTP_PROXY=http://10.9.9.9:1".into(),
+                    "HTTPS_PROXY=http://10.9.9.9:1".into(),
+                    "NO_PROXY=172.17.0.1:47391".into(),
+                ],
+                Some("172.17.0.1:47391".into()),
+            );
+            let given = engine.with(id, |c| c.spec.env.clone()).unwrap();
+            let mut env = given.clone();
+            add_proxy(&engine, id, &mut env);
+            assert_eq!(
+                env,
+                [
+                    given.as_slice(),
+                    &[
+                        "HTTPS_PROXY=http://10.9.9.9:1".to_owned(),
+                        "NO_PROXY=172.17.0.1:47391".to_owned(),
+                    ],
+                ]
+                .concat()
+            );
+            // User-provided NO_PROXY still receives Kiri's mirror endpoint.
+            let mut env_custom_np = vec!["NO_PROXY=.corp".to_owned()];
+            add_proxy(&engine, id, &mut env_custom_np);
+            assert!(
+                env_custom_np.contains(&"NO_PROXY=.corp,172.17.0.1:47391".to_owned()),
+                "{env_custom_np:?}"
+            );
+            assert!(
+                env_custom_np.contains(&"HTTPS_PROXY=http://10.9.9.9:1".to_owned()),
+                "{env_custom_np:?}"
+            );
+            engine.rename(id, "not-builder").unwrap();
+            let mut env = given.clone();
+            add_proxy(&engine, id, &mut env);
+            assert_eq!(env, given, "only Kiri's builder gets it");
+            engine.rename(id, &name).unwrap();
+        }
         assert!(create_for_buildx(&engine, &create_req).is_none(), "existing builder falls through to 409");
 
         drop(engine);
