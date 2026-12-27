@@ -2238,5 +2238,6 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "เลือกตารางที่เปิดแผงด้านข้างเมื่อคลิก หรือมุมมองแบ่งหน้าจอแบบถาวร",
   "Drawer opens on row click": "เปิดแผงด้านข้างเมื่อคลิกแถว",
   "List and details side by side": "รายการและรายละเอียดเคียงข้างกัน",
-  "Inspired by {name}": "ได้แรงบันดาลใจจาก {name}"
+  "Inspired by {name}": "ได้แรงบันดาลใจจาก {name}",
+  "Pull newer images and recreate what changed": "พูลอิมเมจที่ใหม่กว่าและสร้างสิ่งที่เปลี่ยนใหม่"
 }

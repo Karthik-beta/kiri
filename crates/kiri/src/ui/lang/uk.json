@@ -2238,5 +2238,6 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Виберіть таблицю з бічною панеллю по кліку або постійний роздільний вигляд.",
   "Drawer opens on row click": "Панель відкривається кліком по рядку",
   "List and details side by side": "Список і деталі поруч",
-  "Inspired by {name}": "Натхненно {name}"
+  "Inspired by {name}": "Натхненно {name}",
+  "Pull newer images and recreate what changed": "Отримати новіші образи й перестворити те, що змінилося"
 }

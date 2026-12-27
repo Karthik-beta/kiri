@@ -2238,5 +2238,6 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Tıklandığında yan çekmece açan bir tablo veya kalıcı bölünmüş görünüm seçin.",
   "Drawer opens on row click": "Satıra tıklandığında çekmece açılır",
   "List and details side by side": "Liste ve ayrıntılar yan yana",
-  "Inspired by {name}": "{name} uygulamasından ilham alındı"
+  "Inspired by {name}": "{name} uygulamasından ilham alındı",
+  "Pull newer images and recreate what changed": "Daha yeni imajları çek ve değişenleri yeniden oluştur"
 }

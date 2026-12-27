@@ -2238,5 +2238,6 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Pilih tabel yang membuka panel samping saat diklik, atau tampilan bagi permanen.",
   "Drawer opens on row click": "Panel terbuka saat baris diklik",
   "List and details side by side": "Daftar dan detail berdampingan",
-  "Inspired by {name}": "Terinspirasi oleh {name}"
+  "Inspired by {name}": "Terinspirasi oleh {name}",
+  "Pull newer images and recreate what changed": "Pull image yang lebih baru dan buat ulang yang berubah"
 }

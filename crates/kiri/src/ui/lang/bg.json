@@ -2238,5 +2238,6 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Изберете таблица, която отваря страничен панел при клик, или постоянен разделен изглед.",
   "Drawer opens on row click": "Панелът се отваря при клик на ред",
   "List and details side by side": "Списък и детайли един до друг",
-  "Inspired by {name}": "Вдъхновено от {name}"
+  "Inspired by {name}": "Вдъхновено от {name}",
+  "Pull newer images and recreate what changed": "Изтегляне на по-новите образи и пресъздаване на промененото"
 }

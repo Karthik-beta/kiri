@@ -2238,5 +2238,6 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Pasirinkite lentelę, spustelėjus atveriančią šoninį skydelį, arba nuolatinį padalintą rodinį.",
   "Drawer opens on row click": "Skydelis atveriamas spustelėjus eilutę",
   "List and details side by side": "Sąrašas ir išsami informacija greta",
-  "Inspired by {name}": "Įkvėpta {name}"
+  "Inspired by {name}": "Įkvėpta {name}",
+  "Pull newer images and recreate what changed": "Traukti naujesnius atvaizdus ir iš naujo sukurti, kas pasikeitė"
 }

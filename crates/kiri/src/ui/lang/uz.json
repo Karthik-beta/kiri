@@ -2238,5 +2238,6 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Bosilganda yon panel ochadigan jadvalni yoki doimiy boʻlingan koʻrinishni tanlang.",
   "Drawer opens on row click": "Qatorga bosilganda panel ochiladi",
   "List and details side by side": "Roʻyxat va tafsilotlar yonma-yon",
-  "Inspired by {name}": "{name} asosida ilhomlangan"
+  "Inspired by {name}": "{name} asosida ilhomlangan",
+  "Pull newer images and recreate what changed": "Yangiroq obrazlarni yuklab olish va o‘zgarganini qayta yaratish"
 }

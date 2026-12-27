@@ -2238,5 +2238,6 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "Tria una taula que obri un panell lateral en fer clic o una vista dividida fixa.",
   "Drawer opens on row click": "El panell s'obre en clicar una fila",
   "List and details side by side": "Llista i detalls de costat",
-  "Inspired by {name}": "Inspirat en {name}"
+  "Inspired by {name}": "Inspirat en {name}",
+  "Pull newer images and recreate what changed": "Baixa les imatges més noves i recrea el que ha canviat"
 }

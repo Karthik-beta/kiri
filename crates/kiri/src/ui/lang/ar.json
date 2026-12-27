@@ -2238,5 +2238,6 @@
   "Choose a table that opens a side drawer on click, or a persistent Split view.": "اختر جدولاً يفتح درجاً جانبياً عند النقر، أو عرضاً مقسّماً ثابتاً.",
   "Drawer opens on row click": "يُفتح الدرج عند النقر على صف",
   "List and details side by side": "القائمة والتفاصيل جنباً إلى جنب",
-  "Inspired by {name}": "مستوحى من {name}"
+  "Inspired by {name}": "مستوحى من {name}",
+  "Pull newer images and recreate what changed": "سحب الصور الأحدث وإعادة إنشاء ما تغيّر"
 }
