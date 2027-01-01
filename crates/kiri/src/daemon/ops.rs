@@ -41,7 +41,14 @@ pub fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixS
                     ("GET", "top") => reply(w, top(req, engine, id), 200),
                     ("POST", "pause") => reply(w, engine.pause(id, true).map(|()| Value::Null), 204),
                     ("POST", "unpause") => reply(w, engine.pause(id, false).map(|()| Value::Null), 204),
-                    ("POST", "rename") => reply(w, engine.rename(id, req.query("name").unwrap_or_default()).map(|()| Value::Null), 204),
+                    ("POST", "rename") => {
+                        let new_name = req.query("name").unwrap_or_default();
+                        if *caller != Caller::Host && new_name.trim_start_matches('/').starts_with("machine-") {
+                            reply(w, Err(Error::Forbidden("only host callers may rename containers to machine-*".into())), 204)
+                        } else {
+                            reply(w, engine.rename(id, new_name).map(|()| Value::Null), 204)
+                        }
+                    }
                     ("POST", "update") => reply(w, update(req, engine, id), 200),
                     ("GET", "changes") => reply(w, changes(engine, id), 200),
                     ("GET", "export") => export(engine, id, caller, w),
@@ -136,8 +143,13 @@ fn stats(req: &Request, engine: &Engine, key: &str, w: &mut UnixStream) -> io::R
     http::chunk(w, format!("{}\n", stats_json(&id, &name, &prev, None, ceiling)).as_bytes())?;
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        // A stopped container ends the stream; a gone client ends the write.
-        let Ok((_, _, now)) = engine.stats(&id) else { break };
+        // A transient guest timeout or backpressure skips one sample; a
+        // stopped container ends the stream; a gone client ends the write.
+        let now = match engine.stats(&id) {
+            Ok((_, _, now)) => now,
+            Err(Error::Io(e)) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => continue,
+            Err(_) => break,
+        };
         http::chunk(w, format!("{}\n", stats_json(&id, &name, &now, Some(&prev), ceiling)).as_bytes())?;
         prev = now;
     }
@@ -838,6 +850,43 @@ fn epoch(v: Option<&str>) -> Result<Option<f64>, Error> {
         .ok_or_else(|| Error::BadRequest(format!("invalid timestamp: {s}")))
 }
 
+/// The same bound as whole seconds and nanoseconds, which an `f64` cannot tell
+/// apart. Digits past the ninth are dropped; negative fractions normalize into
+/// `(floor_secs, pos_nanos)` so tuple order matches real-number order.
+fn epoch_nanos(value: &str) -> Option<(i64, u32)> {
+    let neg = value.starts_with('-');
+    let unsigned = value.strip_prefix('-').or_else(|| value.strip_prefix('+')).unwrap_or(value);
+    let (secs_str, frac) = unsigned.split_once('.').unwrap_or((unsigned, "0"));
+    if secs_str.is_empty()
+        || !secs_str.bytes().all(|b| b.is_ascii_digit())
+        || frac.is_empty()
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let secs: i64 = secs_str.parse().ok()?;
+    let digits = frac.bytes().chain(std::iter::repeat(b'0')).take(9);
+    let nanos = digits.fold(0u32, |n, b| n * 10 + u32::from(b - b'0'));
+    if neg {
+        if nanos == 0 {
+            secs.checked_neg().map(|s| (s, 0))
+        } else {
+            secs.checked_neg().and_then(|s| s.checked_sub(1)).map(|s| (s, 1_000_000_000 - nanos))
+        }
+    } else {
+        Some((secs, nanos))
+    }
+}
+
+/// True when a Docker event query bound is the `-1` "unset" sentinel
+/// (Docker API 1.47 / Moby 27.5.1 treats `-1` as no bound).
+fn is_unset_bound(raw: Option<&str>) -> bool {
+    raw.is_some_and(|r| {
+        let (secs, frac) = r.split_once('.').unwrap_or((r, "0"));
+        secs == "-1" && !frac.is_empty() && frac.bytes().all(|b| b == b'0')
+    })
+}
+
 /// Strips any tag or digest from an image reference and drops canonical Docker Hub
 /// prefixes (`docker.io/`, `library/`) so `alpine` matches `alpine:latest` and
 /// `docker.io/library/alpine:latest`, matching Docker's `reference.FamiliarName`.
@@ -932,24 +981,46 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
             return Ok(Next::KeepAlive);
         }
     };
-    let since = match epoch(req.query("since")) {
+    let (raw_since, raw_until) = (req.query("since"), req.query("until"));
+    let since = match epoch(raw_since) {
         Ok(v) => v,
         Err(e) => {
             error(w, e)?;
             return Ok(Next::KeepAlive);
         }
     };
-    let until = match epoch(req.query("until")) {
+    let until = match epoch(raw_until) {
         Ok(v) => v,
         Err(e) => {
             error(w, e)?;
             return Ok(Next::KeepAlive);
         }
     };
-    if let (Some(s), Some(u)) = (since, until)
-        && s > u
-    {
-        error(w, Error::BadRequest("since cannot be greater than until".into()))?;
+    let (since, since_ns) = if is_unset_bound(raw_since) {
+        (None, None)
+    } else {
+        (since, raw_since.and_then(epoch_nanos))
+    };
+    let (until, until_ns) = if is_unset_bound(raw_until) {
+        (None, None)
+    } else {
+        (until, raw_until.and_then(epoch_nanos))
+    };
+    let reversed = match (since, until) {
+        (Some(a), Some(b)) => match (since_ns, until_ns) {
+            (Some(from), Some(to)) => from > to,
+            _ => a > b,
+        },
+        _ => false,
+    };
+    if reversed {
+        let (s, u) = (raw_since.unwrap_or_default(), raw_until.unwrap_or_default());
+        error(
+            w,
+            Error::BadRequest(format!(
+                "`since` time ({s}) cannot be after `until` time ({u})"
+            )),
+        )?;
         return Ok(Next::KeepAlive);
     }
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
@@ -1002,6 +1073,100 @@ mod events_tests {
         v.into_iter()
             .map(|e| e["Actor"]["ID"].as_str().unwrap())
             .collect()
+    }
+
+    /// `GET /events` answers 400 when `since` is after `until`, to the
+    /// nanosecond, as Docker does; every other pair of bounds still streams.
+    #[test]
+    fn events_time_range_that_ends_before_it_starts_is_a_bad_request() {
+        use super::{Request, events};
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let root = std::env::temp_dir().join(format!("kiri-events-range-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+        let ask = |query: &[(&str, &str)]| {
+            let (mut server, mut client) = UnixStream::pair().unwrap();
+            // Without `until` the stream is live: it ends once the client is gone.
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            events(
+                &Request::internal("GET", "/events", query, Vec::new()),
+                &engine,
+                &mut server,
+            )
+            .unwrap();
+            drop(server);
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            answer
+        };
+        for (since, until) in [
+            ("1700000001", "1700000000"),
+            ("1700000000.000000001", "1700000000.000000000"),
+            ("1700000000.000000001", "1700000000"),
+            ("1700000000.5", "1700000000.499999999"),
+            // Digits past the nanosecond are dropped, never rounded up.
+            ("1700000001", "1700000000.999999999999999999"),
+            // Negative fractional timestamps preserve real-number ordering; -1.5 is not unset.
+            ("0.2", "-0.5"),
+            ("-2.1", "-2.9"),
+            ("-1.4", "-1.5"),
+            ("10", "-1.5"),
+        ] {
+            let answer = ask(&[("since", since), ("until", until)]);
+            assert!(
+                answer.starts_with("HTTP/1.1 400 "),
+                "{since} {until}: {answer}"
+            );
+            let message = format!("`since` time ({since}) cannot be after `until` time ({until})");
+            assert!(answer.contains(&message), "{answer}");
+        }
+        for query in [
+            &[("since", "1700000000"), ("until", "1700000000.000000000")][..],
+            &[("since", "1700000000"), ("until", "1700000001")],
+            &[
+                ("since", "1700000000.000000000"),
+                ("until", "1700000000.000000001"),
+            ],
+            &[("since", "1700000000.05"), ("until", "1700000000.5")],
+            &[
+                ("since", "1700000000.999999999999999999"),
+                ("until", "1700000000.999999999"),
+            ],
+            &[("since", "-0.5"), ("until", "0.2")],
+            &[("since", "-2.9"), ("until", "-2.1")],
+            &[("since", "-1.5"), ("until", "-1.4")],
+            &[("since", "1700000000")],
+            &[("until", "1700000000")],
+            &[("since", ""), ("until", "1700000000")],
+            // Docker reads -1 as a bound that was not given.
+            &[("since", "1700000000"), ("until", "-1")],
+            &[("since", "-1"), ("until", "1700000000")],
+            &[("until", "-1")],
+            &[("since", "-1")],
+        ] {
+            let answer = ask(query);
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{query:?}: {answer}");
+        }
+        // Verify `-1` behaves as unset during replay too (not `-1.0`):
+        // `since=1&until=-1` replays past events; `since=-1` streams live only.
+        engine.network_create("ev-net-1541", Default::default()).unwrap();
+        let replayed_open_until = ask(&[("since", "1"), ("until", "-1")]);
+        assert!(replayed_open_until.starts_with("HTTP/1.1 200 "), "{replayed_open_until}");
+        assert!(
+            replayed_open_until.contains("ev-net-1541"),
+            "until=-1 must not filter out replayed events: {replayed_open_until}"
+        );
+        let live_only_unset_since = ask(&[("since", "-1")]);
+        assert!(live_only_unset_since.starts_with("HTTP/1.1 200 "), "{live_only_unset_since}");
+        assert!(
+            !live_only_unset_since.contains("ev-net-1541"),
+            "since=-1 must not replay past history: {live_only_unset_since}"
+        );
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// `docker events --until` alone replays the kept events up to it, as

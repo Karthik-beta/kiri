@@ -64,7 +64,7 @@ mod daemon {
 mod diag;
 #[cfg(any(unix, windows))]
 mod docker;
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window"), windows, test))]
+#[cfg(any(unix, windows))]
 #[cfg_attr(not(any(target_os = "macos", all(target_os = "linux", feature = "window"))), allow(dead_code))]
 mod dockerctx;
 // `kiri doctor`: whether this installation works (Windows: docker here, the engine in WSL).
@@ -99,6 +99,10 @@ mod k8s;
 mod kubeconfig;
 #[cfg(unix)]
 mod machine;
+#[cfg(unix)]
+mod machine_config;
+#[cfg(unix)]
+mod sandbox;
 // `kiri node enable | disable`: a Linux host as a Kubernetes node.
 #[cfg(any(unix, windows))]
 mod node;
@@ -201,9 +205,13 @@ const USAGE_LINES: &[&str] = &[
     "       kiri PORT [NAME]           share a local port on the internet (same as kiri share PORT)",
     "       kiri share PORT|CONTAINER [--name N] [--auth USER:PASS|PASSCODE] | share login | logout | status",
     "       kiri k8s start [--use] | stop | status | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
+    "       kiri hive deploy | list | status | plan | scale | rollback | migrate | secret | routes | rm   deploy and manage Kiri Hive applications on a Kiri Fleet",
+    "       kiri fleet login | logout | whoami | overview | machines | cluster | node | observe | audit   manage Kiri Linux clusters and Fleet nodes",
     "       kiri usb [list] | attach DEVICE | detach DEVICE   USB devices for containers, beta (Mac: pass through to the VM)",
     "       kiri gpu [status | enable | disable | setup | inference | test]   GPU passthrough, Metal bridge, and Linux CDI setup",
     "       kiri machine create NAME [--distro D | --image IMAGE] [--home local|host] [--systemd] | list | shell NAME | start | stop | restart | delete NAME",
+    #[cfg(any(unix, windows))]
+    "       kiri box | kbx create | exec | shell | run | ls | stop | rm | policy | export | snapshot | pool ...   isolated agent sandboxes",
     #[cfg(target_os = "linux")]
     "       kiri node enable [--yes] | disable [--yes]   Kiri as a Kubernetes node's runtime (systemd hosts)",
     #[cfg(target_os = "macos")]
@@ -319,8 +327,12 @@ enum Command<'a> {
     Plugin(&'a [String]),
     #[cfg(unix)]
     K8s(&'a [String]),
+    Hive(&'a [String]),
+    Fleet(&'a [String]),
     #[cfg(unix)]
     Machine(&'a [String]),
+    #[cfg(any(unix, windows))]
+    Box(&'a [String]),
     #[cfg(any(unix, windows))]
     Node(&'a [String]),
     #[cfg(any(unix, windows))]
@@ -415,8 +427,12 @@ impl<'a> Command<'a> {
             Some("plugin") => Some(Command::Plugin(&args[1..])),
             #[cfg(unix)]
             Some("k8s") => Some(Command::K8s(&args[1..])),
+            Some("hive" | "hives") => Some(Command::Hive(&args[1..])),
+            Some("fleet") => Some(Command::Fleet(&args[1..])),
             #[cfg(unix)]
             Some("machine") => Some(Command::Machine(&args[1..])),
+            #[cfg(any(unix, windows))]
+            Some("box" | "kbx") => Some(Command::Box(&args[1..])),
             #[cfg(any(unix, windows))]
             Some("node") => Some(Command::Node(&args[1..])),
             #[cfg(any(unix, windows))]
@@ -456,6 +472,24 @@ impl<'a> Command<'a> {
             Some(c) if wsl::COMMANDS.contains(&c) => Some(Command::Wsl(args)),
             _ => None,
         }
+    }
+}
+
+fn kbx_dispatch_args(raw: &[String]) -> &[String] {
+    match raw {
+        [first, rest @ ..] if first == "box" => rest,
+        _ => raw,
+    }
+}
+
+fn box_multicall_name(argv0: Option<&str>) -> Option<&'static str> {
+    let raw = argv0.filter(|s| !s.is_empty())?;
+    let file = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
+    if stem.eq_ignore_ascii_case("kbx") {
+        Some("kbx")
+    } else {
+        None
     }
 }
 
@@ -502,6 +536,24 @@ fn main() -> ExitCode {
     if credhelper::active_multicall_name(raw_args.first().map(String::as_str)).is_some() {
         let helper_args = raw_args.get(1..).unwrap_or(&[]);
         return credhelper::run_cli(helper_args);
+    }
+    if box_multicall_name(raw_args.first().map(String::as_str)).is_some() {
+        let box_args = kbx_dispatch_args(raw_args.get(1..).unwrap_or(&[]));
+        if matches!(box_args, [a] if matches!(a.as_str(), "-V" | "--version" | "version")) {
+            println!("kbx (kiri {})", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        #[cfg(unix)]
+        {
+            let quiet_meta = box_args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+                || matches!(box_args.first().map(String::as_str), Some("help") | None);
+            if !quiet_meta {
+                diag::init(diag::Part::Cli);
+            }
+            return exit_cli(sandbox::run(box_args), Some("kbx"));
+        }
+        #[cfg(windows)]
+        return exit_cli(wsl::run_box(box_args), Some("kbx"));
     }
     if let Some(prog) = forge_multicall_name(raw_args.first().map(String::as_str)) {
         let forge_args = raw_args.get(1..).unwrap_or(&[]);
@@ -665,8 +717,18 @@ fn main() -> ExitCode {
         Some(Command::Plugin(rest)) => std::process::exit(plugins::cli::run(rest)),
         #[cfg(unix)]
         Some(Command::K8s(rest)) => k8s::run(rest),
+        Some(Command::Hive(rest)) => kiri_node_ctl::run_hive(rest).map_err(std::io::Error::other),
+        Some(Command::Fleet(rest)) => match kiri_node_ctl::run_fleet(rest) {
+            Ok(0) => Ok(()),
+            Ok(code) => return ExitCode::from(u8::try_from(code).unwrap_or(1)),
+            Err(e) => Err(std::io::Error::other(e)),
+        },
         #[cfg(unix)]
         Some(Command::Machine(rest)) => machine::run(rest),
+        #[cfg(unix)]
+        Some(Command::Box(rest)) => sandbox::run(rest),
+        #[cfg(windows)]
+        Some(Command::Box(rest)) => wsl::run_box(rest),
         #[cfg(any(unix, windows))]
         Some(Command::Node(rest)) => node::run(rest),
         #[cfg(any(unix, windows))]
@@ -1274,6 +1336,43 @@ mod tests {
     }
 
     #[test]
+    fn invoked_as_kbx_matches_all_os_argv0_spellings() {
+        for yes in [
+            "kbx",
+            "/usr/bin/kbx",
+            "/Users/alice/.kiri/bin/kbx",
+            "kbx.exe",
+            r"C:\Users\alice\AppData\Local\Kiri\bin\kbx.exe",
+            r"C:\Kiri\BIN\KBX.EXE",
+        ] {
+            assert_eq!(super::box_multicall_name(Some(yes)), Some("kbx"), "{yes}");
+        }
+        for no in [
+            "kiri",
+            "/Applications/Kiri.app/Contents/MacOS/kiri",
+            "kiri.exe",
+            "kfg",
+            "kbx-worker",
+            "",
+        ] {
+            assert_eq!(super::box_multicall_name(Some(no)), None, "{no}");
+        }
+        assert_eq!(super::box_multicall_name(None), None);
+        assert!(matches!(
+            super::Command::parse(&["kbx".to_owned(), "ls".to_owned()]),
+            Some(super::Command::Box([a])) if a == "ls"
+        ));
+        assert_eq!(
+            super::kbx_dispatch_args(&["box".to_owned(), "serve".to_owned(), "id1".to_owned()]),
+            &["serve".to_owned(), "id1".to_owned()]
+        );
+        assert_eq!(
+            super::kbx_dispatch_args(&["ls".to_owned()]),
+            &["ls".to_owned()]
+        );
+    }
+
+    #[test]
     fn missing_window_libs_parses_ld_trace_and_formats_guidance() {
         let resolved = "\
 \tlinux-vdso.so.1 (0x00007ffc35bf2000)\n\
@@ -1350,5 +1449,20 @@ mod tests {
         assert_eq!(super::window_binary(Some(&dir)), bundled);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hive_and_fleet_commands_parse_on_every_system() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        let hive_args = s(&["hive", "list", "--json"]);
+        assert_eq!(super::Command::parse(&hive_args), Some(super::Command::Hive(&hive_args[1..])));
+        let hives_args = s(&["hives", "status", "web"]);
+        assert_eq!(super::Command::parse(&hives_args), Some(super::Command::Hive(&hives_args[1..])));
+        let fleet_args = s(&["fleet", "--json", "overview"]);
+        assert_eq!(super::Command::parse(&fleet_args), Some(super::Command::Fleet(&fleet_args[1..])));
+        // Listed in top-level help on every platform (macOS, Windows, Linux).
+        assert!(super::usage().contains("kiri hive deploy | list | status | plan | scale | rollback | migrate | secret | routes | rm"));
+        assert!(!super::usage().contains("secret | logs | rm"));
+        assert!(super::usage().contains("kiri fleet login"));
     }
 }

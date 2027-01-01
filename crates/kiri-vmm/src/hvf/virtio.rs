@@ -8,18 +8,19 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+#[cfg(target_os = "macos")]
 use super::ffi::{GicApi, HV_SUCCESS};
 use super::mem::{GuestMemory, ipa_in_ram};
 use crate::qos::with_fast_cores;
 
 /// Tracks live VM worker/vCPU threads so `HvfVm::retire` can wait up to a
 /// bounded deadline instead of blocking forever on a hung host I/O thread.
-pub(super) struct ExitTracker {
+pub(crate) struct ExitTracker {
     live: Mutex<usize>,
     cv: Condvar,
 }
 
-pub(super) struct ExitGuard {
+pub(crate) struct ExitGuard {
     tracker: Arc<ExitTracker>,
 }
 
@@ -34,17 +35,17 @@ impl Drop for ExitGuard {
 }
 
 impl ExitTracker {
-    pub(super) fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self { live: Mutex::new(0), cv: Condvar::new() })
     }
 
-    pub(super) fn track(self: &Arc<Self>) -> ExitGuard {
+    pub(crate) fn track(self: &Arc<Self>) -> ExitGuard {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         *live += 1;
         ExitGuard { tracker: Arc::clone(self) }
     }
 
-    pub(super) fn wait_zero(&self, deadline: Instant) -> bool {
+    pub(crate) fn wait_zero(&self, deadline: Instant) -> bool {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         while *live > 0 {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
@@ -85,6 +86,7 @@ const IRQ_VRING: u32 = 1 << 0;
 const IRQ_CONFIG: u32 = 1 << 1;
 
 const VIRTIO_STATUS_DRIVER_OK: u32 = 4;
+const VIRTIO_STATUS_FEATURES_OK: u32 = 8;
 
 const QUEUE_MAX: u16 = 256;
 
@@ -126,7 +128,20 @@ impl VirtQueue {
         Some(Desc { addr, len, flags, next })
     }
 
-    pub fn pop_avail(&mut self, mem: &GuestMemory) -> Option<u16> {
+    /// Returns the number of unconsumed entries in the available ring, clamped
+    /// to `self.num` so a bogus `avail.idx` jump cannot cause unbounded work.
+    pub fn avail_count(&self, mem: &GuestMemory) -> usize {
+        if !self.ready || self.num == 0 {
+            return 0;
+        }
+        let Some(avail_idx) = self.avail_addr.checked_add(2).and_then(|a| mem.read_u16(a)) else {
+            return 0;
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        usize::from(avail_idx.wrapping_sub(self.last_avail_idx)).min(usize::from(self.num))
+    }
+
+    pub fn peek_avail(&self, mem: &GuestMemory) -> Option<u16> {
         if !self.ready || self.num == 0 {
             return None;
         }
@@ -140,8 +155,16 @@ impl VirtQueue {
         }
         let ring_slot = (self.last_avail_idx % self.num) as u64;
         let head_addr = self.avail_addr.checked_add(4)?.checked_add(ring_slot.checked_mul(2)?)?;
-        let head = mem.read_u16(head_addr)?;
+        mem.read_u16(head_addr)
+    }
+
+    pub fn advance_avail(&mut self) {
         self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
+    }
+
+    pub fn pop_avail(&mut self, mem: &GuestMemory) -> Option<u16> {
+        let head = self.peek_avail(mem)?;
+        self.advance_avail();
         Some(head)
     }
 
@@ -156,8 +179,8 @@ impl VirtQueue {
         avail_idx != self.last_avail_idx
     }
 
-    pub fn collect_chain(&self, mem: &GuestMemory, head: u16) -> Vec<Desc> {
-        let mut out = Vec::new();
+    pub fn collect_chain_into(&self, mem: &GuestMemory, head: u16, out: &mut Vec<Desc>) {
+        out.clear();
         let mut idx = head;
         let mut steps = 0usize;
         while steps < 512 && idx < self.num {
@@ -182,6 +205,11 @@ impl VirtQueue {
             idx = d.next;
             steps += 1;
         }
+    }
+
+    pub fn collect_chain(&self, mem: &GuestMemory, head: u16) -> Vec<Desc> {
+        let mut out = Vec::new();
+        self.collect_chain_into(mem, head, &mut out);
         out
     }
 
@@ -220,6 +248,89 @@ pub(super) fn write_chain_checked(chain: &[Desc], mem: &GuestMemory, data: &[u8]
         off += cap;
     }
     (off as u32, true)
+}
+
+/// Writes `first` followed immediately by `second` across the writable
+/// descriptors of `chain` with zero intermediate heap allocation or copy.
+pub(super) fn write_chain_two_checked(
+    chain: &[Desc],
+    mem: &GuestMemory,
+    first: &[u8],
+    second: &[u8],
+) -> (u32, bool) {
+    let total = first.len() + second.len();
+    let mut off = 0usize;
+    for d in chain.iter().filter(|d| d.flags & VRING_DESC_F_WRITE != 0) {
+        if off >= total {
+            break;
+        }
+        let mut d_off = 0usize;
+        let d_len = d.len as usize;
+        if off < first.len() && d_off < d_len {
+            let take = (d_len - d_off).min(first.len() - off);
+            let Some(dst) = d.addr.checked_add(d_off as u64) else {
+                return (off as u32, false);
+            };
+            if mem.write_bytes(dst, &first[off..off + take]).is_err() {
+                return (off as u32, false);
+            }
+            off += take;
+            d_off += take;
+        }
+        if off >= first.len() && off < total && d_off < d_len {
+            let s_off = off - first.len();
+            let take = (d_len - d_off).min(second.len() - s_off);
+            let Some(dst) = d.addr.checked_add(d_off as u64) else {
+                return (off as u32, false);
+            };
+            if mem.write_bytes(dst, &second[s_off..s_off + take]).is_err() {
+                return (off as u32, false);
+            }
+            off += take;
+        }
+    }
+    (off as u32, true)
+}
+
+/// Appends guest descriptor payloads from `chain` into `out`, returning the
+/// `(start, end)` byte range in `out` or `None` without extending `out` if the
+/// combined length overflows or exceeds `max_bytes`, or if any descriptor GPA
+/// falls outside guest RAM.
+pub(super) fn read_chain_append_bounded(
+    chain: &[Desc],
+    mem: &GuestMemory,
+    max_bytes: usize,
+    skip_write_descs: bool,
+    out: &mut Vec<u8>,
+) -> Option<(usize, usize)> {
+    let mut total = 0usize;
+    for d in chain {
+        if skip_write_descs && (d.flags & VRING_DESC_F_WRITE != 0) {
+            continue;
+        }
+        total = total.checked_add(d.len as usize)?;
+        if total > max_bytes {
+            return None;
+        }
+    }
+    let start = out.len();
+    out.resize(start + total, 0);
+    let mut off = start;
+    for d in chain {
+        if skip_write_descs && (d.flags & VRING_DESC_F_WRITE != 0) {
+            continue;
+        }
+        let len = d.len as usize;
+        if len == 0 {
+            continue;
+        }
+        if mem.read_bytes(d.addr, &mut out[off..off + len]).is_err() {
+            out.truncate(start);
+            return None;
+        }
+        off += len;
+    }
+    Some((start, start + total))
 }
 
 /// Reads guest descriptor payloads from `chain` into a single buffer, returning
@@ -261,6 +372,9 @@ pub trait VirtioDevice: Send {
     fn device_id(&self) -> u32;
     fn device_features(&self) -> u64;
     fn num_queues(&self) -> usize;
+    fn queue_max(&self) -> u16 {
+        QUEUE_MAX
+    }
     fn read_config(&self, offset: u64, size: usize) -> u64 {
         let _ = (offset, size);
         0
@@ -269,6 +383,15 @@ pub trait VirtioDevice: Send {
         let _ = (offset, size, val);
     }
     fn reset(&mut self) {}
+    fn set_driver_features(&mut self, _features: u64) {}
+    fn has_immediate_rx(&self) -> bool {
+        false
+    }
+    /// Called once when inline RX delivery after a TX kick still left frames
+    /// queued (because the guest RX ring had no room), so the background
+    /// worker can switch from `poll(-1)` to bounded retry polling without
+    /// ever self-waking during `VirtioLink::deliver`.
+    fn on_pending_rx_after_tx(&self) {}
     fn handle_queue(&mut self, queue_idx: usize, q: &mut VirtQueue, mem: &GuestMemory) -> bool;
     /// Optional variant that can raise `IRQ_VRING` per completed request
     /// (for example so a slow `VIRTIO_BLK_T_FLUSH` does not delay earlier
@@ -290,6 +413,9 @@ pub trait ConcurrentVirtioDevice: Send + Sync {
     fn device_id(&self) -> u32;
     fn device_features(&self) -> u64;
     fn num_queues(&self) -> usize;
+    fn queue_max(&self) -> u16 {
+        QUEUE_MAX
+    }
     fn read_config(&self, offset: u64, size: usize) -> u64 {
         let _ = (offset, size);
         0
@@ -315,24 +441,52 @@ pub trait ConcurrentVirtioDevice: Send + Sync {
     /// `PooledVirtioMmio` publishes into writable descriptors only after
     /// re-checking `reset_gen == epoch` under the transport lock.
     fn execute_request(&self, queue_idx: usize, req_bytes: &[u8], epoch: u64) -> Option<Vec<u8>>;
+    /// Fast pre-check on the leading FUSE header bytes before copying a full
+    /// request payload from guest RAM on the vCPU HVC direct path.
+    fn can_execute_direct_header(
+        &self,
+        queue_idx: usize,
+        req_prefix: &[u8],
+        in_bytes: usize,
+        out_cap: usize,
+    ) -> bool {
+        let _ = (queue_idx, req_prefix, in_bytes, out_cap);
+        true
+    }
+    /// Optional synchronous fast path invoked directly from a vCPU HVC trap
+    /// without taking the transport lock. Returns `None` to decline and let the
+    /// guest fall back to the normal asynchronous virtqueue pool.
+    fn execute_direct_request(
+        &self,
+        queue_idx: usize,
+        req_bytes: &[u8],
+        out_cap: usize,
+        epoch: u64,
+    ) -> Option<Vec<u8>> {
+        let _ = (queue_idx, req_bytes, out_cap, epoch);
+        None
+    }
 }
 
 pub trait IrqSink: Send + Sync {
     fn set_level(&self, level: bool);
 }
 
+#[cfg(target_os = "macos")]
 struct GicIrqSink {
     gic: &'static GicApi,
     irq_intid: u32,
     errors: AtomicU64,
 }
 
+#[cfg(target_os = "macos")]
 impl GicIrqSink {
     fn new(gic: &'static GicApi, irq_intid: u32) -> Self {
         Self { gic, irq_intid, errors: AtomicU64::new(0) }
     }
 }
 
+#[cfg(target_os = "macos")]
 impl IrqSink for GicIrqSink {
     fn set_level(&self, level: bool) {
         // SAFETY: `gic` was created before vCPUs; `irq_intid` is a valid SPI.
@@ -351,8 +505,8 @@ impl IrqSink for GicIrqSink {
 
 /// Interrupt status kept outside the device lock so IRQ status reads (`0x060`)
 /// and acks (`0x064`) never wait for slow host I/O while keeping status updates
-/// and `set_spi` level transitions race-free.
-struct IrqState {
+/// and IRQ line transitions race-free.
+pub(crate) struct IrqState {
     status: Mutex<u32>,
     sink: Arc<dyn IrqSink>,
 }
@@ -362,7 +516,7 @@ impl IrqState {
         Self { status: Mutex::new(0), sink }
     }
 
-    fn read(&self) -> u32 {
+    pub(crate) fn read(&self) -> u32 {
         *self.status.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -372,7 +526,7 @@ impl IrqState {
         self.sink.set_level(*s != 0);
     }
 
-    fn ack(&self, bits: u32) {
+    pub(crate) fn ack(&self, bits: u32) {
         let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
         *s &= !bits;
         self.sink.set_level(*s != 0);
@@ -401,8 +555,14 @@ pub struct VirtioMmio<D: VirtioDevice> {
 }
 
 impl<D: VirtioDevice> VirtioMmio<D> {
+    #[cfg(target_os = "macos")]
     pub fn new(base: u64, size: u64, irq_intid: u32, gic: &'static GicApi, mem: Arc<GuestMemory>, dev: D) -> Self {
         let irq = Arc::new(IrqState::new(Arc::new(GicIrqSink::new(gic, irq_intid))));
+        Self::with_irq(base, size, irq, mem, dev)
+    }
+
+    pub fn new_with_sink(base: u64, size: u64, sink: Arc<dyn IrqSink>, mem: Arc<GuestMemory>, dev: D) -> Self {
+        let irq = Arc::new(IrqState::new(sink));
         Self::with_irq(base, size, irq, mem, dev)
     }
 
@@ -428,6 +588,10 @@ impl<D: VirtioDevice> VirtioMmio<D> {
         }
     }
 
+    pub(crate) fn irq_handle(&self) -> Arc<IrqState> {
+        Arc::clone(&self.irq)
+    }
+
     pub fn is_driver_ok(&self) -> bool {
         self.status & VIRTIO_STATUS_DRIVER_OK != 0
     }
@@ -442,7 +606,14 @@ impl<D: VirtioDevice> VirtioMmio<D> {
     }
 
     pub fn serve_queue(&mut self, queue_idx: usize) {
-        if self.handle_queue_only(queue_idx) {
+        let mut signaled = self.handle_queue_only(queue_idx);
+        if queue_idx != 0 && self.dev.has_immediate_rx() {
+            signaled |= self.handle_queue_only(0);
+            if self.dev.has_immediate_rx() {
+                self.dev.on_pending_rx_after_tx();
+            }
+        }
+        if signaled {
             self.irq.raise(IRQ_VRING);
         }
     }
@@ -476,7 +647,7 @@ impl<D: VirtioDevice> VirtioMmio<D> {
             }
             0x034 => {
                 if (self.queue_sel as usize) < self.queues.len() {
-                    QUEUE_MAX as u64
+                    self.dev.queue_max() as u64
                 } else {
                     0
                 }
@@ -506,7 +677,7 @@ impl<D: VirtioDevice> VirtioMmio<D> {
             0x030 => self.queue_sel = v32,
             0x038 => {
                 if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
-                    q.num = (v32 as u16).min(QUEUE_MAX);
+                    q.num = v32.min(u32::from(self.dev.queue_max())) as u16;
                 }
             }
             0x044 => {
@@ -521,13 +692,20 @@ impl<D: VirtioDevice> VirtioMmio<D> {
             0x070 => {
                 if v32 == 0 {
                     self.status = 0;
+                    self.drv_features = 0;
                     self.irq.clear();
                     for q in &mut self.queues {
                         q.reset();
                     }
                     self.dev.reset();
                 } else {
+                    let prev = self.status;
                     self.status = v32;
+                    let ready_bits = VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK;
+                    if (prev & ready_bits) == 0 && (v32 & ready_bits) != 0 {
+                        let negotiated = self.drv_features & self.dev.device_features();
+                        self.dev.set_driver_features(negotiated);
+                    }
                 }
             }
             0x080 => {
@@ -592,6 +770,7 @@ pub struct AsyncVirtioMmio<D: VirtioDevice + 'static> {
 }
 
 impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
+    #[cfg(target_os = "macos")]
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         name: &str,
@@ -606,6 +785,7 @@ impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
         Self::spawn_tracked(name, base, size, irq_intid, gic, mem, dev, None, fast_cores)
     }
 
+    #[cfg(target_os = "macos")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_tracked(
         name: &str,
@@ -644,7 +824,7 @@ impl<D: VirtioDevice + 'static> AsyncVirtioMmio<D> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn_with_sink_tracked(
+    pub(crate) fn spawn_with_sink_tracked(
         name: &str,
         base: u64,
         size: u64,
@@ -806,12 +986,15 @@ pub struct PooledVirtioMmio<D: ConcurrentVirtioDevice + 'static> {
     irq: Arc<IrqState>,
     status: AtomicU32,
     stop: Arc<AtomicBool>,
+    reset_gen_atomic: AtomicU64,
+    req_queue_desc: AtomicU64,
     notify: Arc<NotifyState>,
     mmio: Arc<Mutex<PooledTransport>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
+    #[cfg(target_os = "macos")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_tracked(
         name_prefix: &str,
@@ -846,7 +1029,7 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn spawn_with_sink_tracked(
+    pub(crate) fn spawn_with_sink_tracked(
         name_prefix: &str,
         worker_count: usize,
         sink: Arc<dyn IrqSink>,
@@ -968,6 +1151,8 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
             irq,
             status: AtomicU32::new(0),
             stop,
+            reset_gen_atomic: AtomicU64::new(0),
+            req_queue_desc: AtomicU64::new(0),
             notify,
             mmio,
             workers: Mutex::new(workers),
@@ -998,7 +1183,7 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
                     }
                     0x034 => {
                         if (m.queue_sel as usize) < m.queues.len() {
-                            QUEUE_MAX as u64
+                            self.dev.queue_max() as u64
                         } else {
                             0
                         }
@@ -1034,6 +1219,8 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
                     if v32 == 0 {
                         m.reset_gen = m.reset_gen.wrapping_add(1);
                         let next_gen = m.reset_gen;
+                        self.req_queue_desc.store(0, Ordering::Release);
+                        self.reset_gen_atomic.store(next_gen, Ordering::Release);
                         {
                             let mut n = self.notify.inner.lock().unwrap_or_else(|e| e.into_inner());
                             n.pending_mask = 0;
@@ -1070,22 +1257,34 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
                     0x030 => m.queue_sel = v32,
                     0x038 => {
                         if let Some(q) = m.queues.get_mut(qsel) {
-                            q.num = (v32 as u16).min(QUEUE_MAX);
+                            q.num = v32.min(u32::from(self.dev.queue_max())) as u16;
                         }
                     }
                     0x044 => {
                         if let Some(q) = m.queues.get_mut(qsel) {
                             q.ready = v32 != 0;
+                            if qsel == 1 {
+                                self.req_queue_desc.store(
+                                    if q.ready { q.desc_addr } else { 0 },
+                                    Ordering::Release,
+                                );
+                            }
                         }
                     }
                     0x080 => {
                         if let Some(q) = m.queues.get_mut(qsel) {
                             q.desc_addr = (q.desc_addr & 0xffff_ffff_0000_0000) | (v32 as u64);
+                            if qsel == 1 && q.ready {
+                                self.req_queue_desc.store(q.desc_addr, Ordering::Release);
+                            }
                         }
                     }
                     0x084 => {
                         if let Some(q) = m.queues.get_mut(qsel) {
                             q.desc_addr = (q.desc_addr & 0x0000_0000_ffff_ffff) | ((v32 as u64) << 32);
+                            if qsel == 1 && q.ready {
+                                self.req_queue_desc.store(q.desc_addr, Ordering::Release);
+                            }
                         }
                     }
                     0x090 => {
@@ -1116,6 +1315,42 @@ impl<D: ConcurrentVirtioDevice + 'static> PooledVirtioMmio<D> {
 
     pub fn dev(&self) -> &Arc<D> {
         &self.dev
+    }
+
+    /// Fast header-only eligibility check so declined requests (such as writes
+    /// above the inline size limit or blocking opcodes) avoid copying their
+    /// full payload from guest RAM.
+    pub fn can_execute_direct_header(
+        &self,
+        desc_ipa: u64,
+        req_prefix: &[u8],
+        in_bytes: usize,
+        out_cap: usize,
+    ) -> bool {
+        if desc_ipa == 0 || self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.req_queue_desc.load(Ordering::Acquire) != desc_ipa {
+            return false;
+        }
+        self.dev.can_execute_direct_header(1, req_prefix, in_bytes, out_cap)
+    }
+
+    /// Executes a single request synchronously from a vCPU HVC fast path
+    /// without taking the transport lock, verifying request queue 1's active
+    /// descriptor table IPA and reset epoch before execution. Once the device
+    /// returns `Some(reply)`, the request has already run and is never
+    /// downgraded to `None` (which would cause the guest to retry and duplicate
+    /// mutating operations).
+    pub fn execute_direct(&self, desc_ipa: u64, req_bytes: &[u8], out_cap: usize) -> Option<Vec<u8>> {
+        if desc_ipa == 0 || self.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let epoch = self.reset_gen_atomic.load(Ordering::Acquire);
+        if self.req_queue_desc.load(Ordering::Acquire) != desc_ipa {
+            return None;
+        }
+        self.dev.execute_direct_request(1, req_bytes, out_cap, epoch)
     }
 
     pub fn shutdown(&self) {
@@ -1693,7 +1928,12 @@ mod tests {
         // Out-of-RAM PFNs are ignored and allocate zero tracker chunks.
         let ram_size = 64 << 20;
         let base_pfn = (super::super::mem::RAM_BASE >> 12) as u32;
-        assert_eq!(tracker.record_inflate_in_ram(&[0, 1, 2, 3, u32::MAX - 3, u32::MAX], ram_size), []);
+        let past_end_pfn = base_pfn + (ram_size >> 12) as u32;
+        let mut out_of_ram = vec![past_end_pfn, past_end_pfn + 1, past_end_pfn + 2, past_end_pfn + 3, u32::MAX - 3, u32::MAX];
+        if base_pfn >= 4 {
+            out_of_ram.extend_from_slice(&[0, 1, 2, 3]);
+        }
+        assert_eq!(tracker.record_inflate_in_ram(&out_of_ram, ram_size), []);
         assert!(tracker.chunks.is_empty());
         assert_eq!(
             tracker.record_inflate_in_ram(&[base_pfn, base_pfn + 1, base_pfn + 2, base_pfn + 3], ram_size),
@@ -2217,6 +2457,7 @@ mod tests {
     }
 
     /// Disk I/O (`AsyncVirtioMmio`) runs at the QoS class configured by `fast_cores`.
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_worker_runs_at_the_class_it_was_given() {
         use crate::qos::{FAST, ORDINARY, class_here};
@@ -2252,6 +2493,7 @@ mod tests {
     }
 
     /// Shared-folder workers (`PooledVirtioMmio`) all run at the QoS class configured by `fast_cores`.
+    #[cfg(target_os = "macos")]
     #[test]
     fn pooled_workers_run_at_the_class_they_were_given() {
         use crate::qos::{FAST, ORDINARY, class_here};
@@ -2306,5 +2548,108 @@ mod tests {
             assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(class), "fast_cores {fast_cores}");
             dev.join();
         }
+    }
+
+    #[test]
+    fn pooled_and_direct_mmio_honor_per_device_queue_max_and_clamp_queue_num() {
+        struct NoIrq;
+        impl IrqSink for NoIrq {
+            fn set_level(&self, _level: bool) {}
+        }
+        struct BigQueueDev;
+        impl ConcurrentVirtioDevice for BigQueueDev {
+            fn device_id(&self) -> u32 {
+                26
+            }
+            fn device_features(&self) -> u64 {
+                VIRTIO_F_VERSION_1
+            }
+            fn num_queues(&self) -> usize {
+                2
+            }
+            fn queue_max(&self) -> u16 {
+                1024
+            }
+            fn execute_request(&self, _: usize, _: &[u8], _: u64) -> Option<Vec<u8>> {
+                None
+            }
+        }
+        let mem = Arc::new(GuestMemory::new_for_test(64 * 1024));
+        let dev = PooledVirtioMmio::spawn_with_sink("test-bigq", 1, Arc::new(NoIrq), mem, BigQueueDev, false).unwrap();
+        dev.mmio_write(0x030, 4, 1);
+        assert_eq!(dev.mmio_read(0x034, 4), 1024);
+        dev.mmio_write(0x038, 4, 1024);
+        assert_eq!(dev.mmio.lock().unwrap().queues[1].num, 1024);
+        // Oversized values (including > u16::MAX) clamp to queue_max rather than wrapping.
+        dev.mmio_write(0x038, 4, 0x1_0004);
+        assert_eq!(dev.mmio.lock().unwrap().queues[1].num, 1024);
+        // Out-of-range queue selector still reports 0.
+        dev.mmio_write(0x030, 4, 2);
+        assert_eq!(dev.mmio_read(0x034, 4), 0);
+        dev.join();
+
+        // Direct VirtioMmio: default device reports 256 and clamps 0x1_0004 to 256 (not 4).
+        struct DefaultDirectDev;
+        impl VirtioDevice for DefaultDirectDev {
+            fn device_id(&self) -> u32 {
+                3
+            }
+            fn device_features(&self) -> u64 {
+                VIRTIO_F_VERSION_1
+            }
+            fn num_queues(&self) -> usize {
+                1
+            }
+            fn handle_queue(&mut self, _: usize, _: &mut VirtQueue, _: &GuestMemory) -> bool {
+                false
+            }
+        }
+        let mem2 = Arc::new(GuestMemory::new_for_test(64 * 1024));
+        let mut direct_default = VirtioMmio::with_irq(
+            0,
+            0x200,
+            Arc::new(IrqState::new(Arc::new(NoIrq))),
+            Arc::clone(&mem2),
+            DefaultDirectDev,
+        );
+        direct_default.mmio_write(0x030, 4, 0);
+        assert_eq!(direct_default.mmio_read(0x034, 4), 256);
+        direct_default.mmio_write(0x038, 4, 0x1_0004);
+        assert_eq!(direct_default.queues[0].num, 256);
+        direct_default.mmio_write(0x030, 4, 1);
+        assert_eq!(direct_default.mmio_read(0x034, 4), 0);
+
+        // Direct VirtioMmio with custom queue_max() == 1024.
+        struct BigDirectDev;
+        impl VirtioDevice for BigDirectDev {
+            fn device_id(&self) -> u32 {
+                26
+            }
+            fn device_features(&self) -> u64 {
+                VIRTIO_F_VERSION_1
+            }
+            fn num_queues(&self) -> usize {
+                2
+            }
+            fn queue_max(&self) -> u16 {
+                1024
+            }
+            fn handle_queue(&mut self, _: usize, _: &mut VirtQueue, _: &GuestMemory) -> bool {
+                false
+            }
+        }
+        let mut direct_big = VirtioMmio::with_irq(
+            0,
+            0x200,
+            Arc::new(IrqState::new(Arc::new(NoIrq))),
+            mem2,
+            BigDirectDev,
+        );
+        direct_big.mmio_write(0x030, 4, 1);
+        assert_eq!(direct_big.mmio_read(0x034, 4), 1024);
+        direct_big.mmio_write(0x038, 4, 1024);
+        assert_eq!(direct_big.queues[1].num, 1024);
+        direct_big.mmio_write(0x038, 4, 0x1_0004);
+        assert_eq!(direct_big.queues[1].num, 1024);
     }
 }

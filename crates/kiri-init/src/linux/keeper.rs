@@ -622,7 +622,7 @@ pub fn spawn_keeper_with_exe(
     let arg2 = CString::new(pod_id).unwrap();
     let argv = [arg0.as_ptr(), arg1.as_ptr(), arg2.as_ptr(), std::ptr::null()];
 
-    let mut env_c: Vec<CString> = Vec::with_capacity(6 + extra_env.len());
+    let mut env_c: Vec<CString> = Vec::with_capacity(8 + extra_env.len());
     let mut push_env = |k: &str, v: &[u8]| -> io::Result<()> {
         let mut bytes = Vec::with_capacity(k.len() + 1 + v.len());
         bytes.extend_from_slice(k.as_bytes());
@@ -641,6 +641,9 @@ pub fn spawn_keeper_with_exe(
     }
     if let Some(data) = std::env::var_os("KIRI_AGENT_DATA") {
         push_env("KIRI_AGENT_DATA", data.as_os_str().as_bytes())?;
+    }
+    if let Some(root) = std::env::var_os("KIRI_KUBELET_ROOT") {
+        push_env("KIRI_KUBELET_ROOT", root.as_os_str().as_bytes())?;
     }
     for (k, v) in extra_env {
         push_env(k, v.as_bytes())?;
@@ -988,8 +991,20 @@ impl CtlClient {
 
     /// Sends an unsolicited container `Output` frame (`call_id = 0`) subject to
     /// the outbox output budget.
-    fn send_output(&mut self, plain_frame: &[u8]) -> io::Result<bool> {
-        kiri_proto::wrap_keeper_frame(0, plain_frame, &mut self.wire_buf);
+    fn send_output(
+        &mut self,
+        id: &str,
+        stream: Stream,
+        data: &[u8],
+        scratch: &mut Vec<u8>,
+    ) -> io::Result<bool> {
+        let overhead = OUTPUT_FRAME_OVERHEAD + 8 + id.len();
+        if data.len() > self.outbox.output_room(overhead) {
+            return Ok(false);
+        }
+        scratch.clear();
+        Msg::Output { id, stream, data }.encode(scratch);
+        kiri_proto::wrap_keeper_frame(0, scratch, &mut self.wire_buf);
         self.outbox.send_output(self.fd(), &self.wire_buf)
     }
 
@@ -1926,12 +1941,8 @@ fn serve_ctl_inner(
                                 unsafe { (*sp).push(bytes) };
                                 log_writer.wake_writer();
                             }
-                            if let Some(ref mut c) = controller
-                                && c.outbox.can_queue_output(overhead + bytes.len())
-                            {
-                                reply_buf.clear();
-                                Msg::Output { id: &p.run.id, stream, data: bytes }.encode(&mut reply_buf);
-                                let _ = c.send_output(&reply_buf);
+                            if let Some(ref mut c) = controller {
+                                let _ = c.send_output(&p.run.id, stream, bytes, &mut reply_buf);
                             }
                         } else if n == 0 {
                             *slot = None;
@@ -3448,6 +3459,46 @@ mod tests {
         let mut plain = Vec::new();
         let (call_id, _) = kiri_proto::unwrap_keeper_frame(&raw, &mut plain).unwrap();
         (call_id, plain)
+    }
+
+    #[test]
+    fn keeper_output_can_fill_the_controller_budget_exactly() {
+        let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let pid = std::process::id();
+        let peer = VerifiedPeer {
+            pid,
+            // SAFETY: geteuid has no pointer arguments or preconditions.
+            uid: unsafe { libc::geteuid() },
+            pidfd: sys::pidfd_open(pid).unwrap(),
+            exe_dev: 0,
+            exe_ino: 0,
+        };
+        let id = "exec-1";
+        let data = b"last bytes";
+        let overhead = OUTPUT_FRAME_OVERHEAD + 8 + id.len();
+        let mut client = CtlClient::new(writer, peer, overhead + data.len());
+        let mut scratch = Vec::new();
+
+        assert!(
+            !client
+                .send_output(id, Stream::Stdout, b"one byte!!+", &mut scratch)
+                .unwrap()
+        );
+        assert!(
+            client
+                .send_output(id, Stream::Stdout, data, &mut scratch)
+                .unwrap()
+        );
+
+        let (call_id, frame) = recv_frame(&mut reader);
+        assert_eq!(call_id, 0);
+        assert!(matches!(
+            kiri_proto::decode(&frame).unwrap(),
+            Msg::Output { id: "exec-1", stream: Stream::Stdout, data: bytes } if bytes == data
+        ));
     }
 
     const ISOLATED_CTL_ENV: &str = "KIRI_KEEPER_ISOLATED_CTL_TEST";

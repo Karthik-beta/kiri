@@ -1,5 +1,6 @@
 mod agent;
 mod apparmor;
+mod binfmt;
 mod cgroup;
 mod container;
 mod devices;
@@ -166,6 +167,14 @@ fn run(init_start_ns: u64) -> io::Result<()> {
                 node_daemon = Some(keeper::capture_parent_daemon_exe());
                 host_dirs(true)?
             }
+            InitMode::Box { id } => {
+                if !transport::is_host_process() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "KIRI_AGENT_DIR must be set for box agent"));
+                }
+                agent::mark_box_mode();
+                sys::set_proc_name(c"kiri-box-init");
+                box_host_dirs(&id)?
+            }
             InitMode::Default => {
                 if !transport::is_host_process() {
                     return Err(io::Error::new(
@@ -203,10 +212,16 @@ fn run(init_start_ns: u64) -> io::Result<()> {
     if transport::is_host_process() {
         // However the agent stops (Shutdown, its daemon gone, SIGTERM, an
         // error), nothing of the engine stays behind on a Linux host.
+        // In box mode, sweep only this box's private cgroup and never touch
+        // the host's network stack or bridges.
         // In node mode (Piece 3f-2, p9), preserve IPv6 forwarding because
         // CNI plugins and running pods rely on it across agent restarts.
         container::sweep(&paths, &paths.cgroup);
-        net::remove_host_network(node_daemon.is_some());
+        if agent::is_box_mode() {
+            let _ = std::fs::remove_dir(&paths.cgroup);
+        } else {
+            net::remove_host_network(node_daemon.is_some());
+        }
     }
     served
 }
@@ -216,14 +231,22 @@ fn run(init_start_ns: u64) -> io::Result<()> {
 enum InitMode {
     Default,
     Node,
+    Box { id: String },
     Keeper { pod_id: String },
     ScopeHelper,
+}
+
+fn is_valid_box_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// A host agent's or keeper's arguments:
 /// - none -> default host agent
 /// - `--node` -> Kubernetes node agent (the only way kiri-init learns node
 ///   mode; it never reads `cri.toml`)
+/// - `--box <id>` -> isolated `kiri box` sandbox agent (private empty netns + per-box cgroup + data dir)
 /// - `--keeper <64-hex pod-id>` -> per-pod keeper process
 /// - `--scope-helper` -> short-lived systemd scope bootstrap helper (exits on stdin EOF)
 ///
@@ -240,6 +263,21 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<Init
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {extra:?}")));
             }
             Ok(InitMode::Node)
+        }
+        Some("--box") => {
+            let Some(id_os) = iter.next() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "--box requires a box id"));
+            };
+            if let Some(extra) = iter.next() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {extra:?}")));
+            }
+            let Some(id) = id_os.to_str() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid non-utf8 box id"));
+            };
+            if !is_valid_box_id(id) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid box id {id:?}")));
+            }
+            Ok(InitMode::Box { id: id.to_owned() })
         }
         Some("--scope-helper") => {
             if let Some(extra) = iter.next() {
@@ -310,6 +348,7 @@ pub(crate) fn ensure_store_id(data_dir: &std::path::Path) -> io::Result<String> 
         id.push(HEX[(b & 0xf) as usize] as char);
     }
 
+    let box_vm = !transport::is_host_process() && agent::booted_as_box();
     let tmp = data_dir.join(format!("{STORE_ID_FILE}.tmp-{}-{}", std::process::id(), &id[..8]));
     let write_res = (|| -> io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
@@ -318,10 +357,14 @@ pub(crate) fn ensure_store_id(data_dir: &std::path::Path) -> io::Result<String> 
             .mode(0o600)
             .open(&tmp)?;
         f.write_all(id.as_bytes())?;
-        f.sync_all()?;
+        if !box_vm {
+            f.sync_all()?;
+        }
         drop(f);
         std::fs::rename(&tmp, &path)?;
-        File::open(data_dir)?.sync_all()?;
+        if !box_vm {
+            File::open(data_dir)?.sync_all()?;
+        }
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -343,12 +386,15 @@ fn serve(paths: &container::Paths, init_start_ns: u64, node_daemon: Option<keepe
     agent::serve(conn, paths, node_daemon)
 }
 
-/// Temporary ext4 repair and offline resize tools unpacked from `initramfs.cpio`
-/// at boot and unlinked right after `/var/lib/kiri` is mounted so steady-state
-/// guest tmpfs usage stays at zero extra bytes (#1118).
+/// Temporary ext4 repair, formatting and offline resize tools unpacked from
+/// `initramfs.cpio` at boot, persisted onto `/var/lib/kiri/.fs-tools` once the
+/// data disk mounts, and unlinked from tmpfs so steady-state guest RAM usage
+/// stays at zero extra bytes (#1118).
 const BOOT_FS_TOOLS: &[&str] = &[
     "/sbin/e2fsck",
+    "/sbin/mke2fs",
     "/sbin/resize2fs",
+    "/etc/mke2fs.conf",
     "/lib/ld-musl-aarch64.so.1",
     "/lib/ld-musl-x86_64.so.1",
     "/usr/lib/libext2fs.so.2",
@@ -370,12 +416,51 @@ fn stage_boot_fs_tools_into_root() {
             let _ = std::fs::create_dir_all(parent);
         }
         if std::fs::copy(p, &dst).is_ok() {
-            let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+            let mode = if src.starts_with("/etc/") { 0o644 } else { 0o755 };
+            let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(mode));
         }
         let _ = std::fs::remove_file(p);
     }
     for dir in ["/sbin", "/usr/lib", "/usr", "/lib"] {
         let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Copies the boot-time ext4 tools onto the mounted `/var/lib/kiri/.fs-tools`
+/// directory before `cleanup_boot_fs_tools` frees the tmpfs copies, so the VM
+/// can format and resize per-machine ext4 disk images with zero steady-state
+/// tmpfs memory cost.
+fn persist_fs_tools_to_disk() {
+    if transport::is_host_process() {
+        return;
+    }
+    let root = PathBuf::from(format!("{DATA}/.fs-tools"));
+    if std::fs::create_dir_all(&root).is_err() {
+        return;
+    }
+    let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+    for &src in BOOT_FS_TOOLS {
+        let p = std::path::Path::new(src);
+        let Ok(sm) = std::fs::metadata(p) else { continue };
+        if !sm.is_file() {
+            continue;
+        }
+        let rel = src.trim_start_matches('/');
+        let dst = root.join(rel);
+        if std::fs::metadata(&dst).is_ok_and(|dm| dm.is_file() && dm.len() == sm.len()) {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = dst.with_extension("tmp");
+        if std::fs::copy(p, &tmp).is_ok() {
+            let mode = if src.starts_with("/etc/") { 0o644 } else { 0o755 };
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
+            if std::fs::rename(&tmp, &dst).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
     }
 }
 
@@ -392,10 +477,42 @@ fn cleanup_boot_fs_tools() {
     }
 }
 
+fn discard_boot_fs_tools_in_initramfs() {
+    for &src in BOOT_FS_TOOLS {
+        let _ = std::fs::remove_file(src);
+    }
+    for dir in ["/sbin", "/usr/lib", "/usr", "/lib"] {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Checks `/proc/cmdline` for `kiri.box` before `leave_initramfs()` moves the
+/// root to tmpfs. Linux's `unknown_bootoption()` drops dotted unknown tokens
+/// before constructing PID 1's `argv`, so mounting `/proc` briefly here avoids
+/// relying on `argv` without touching `agent::BOOTED_AS_BOX` prematurely.
+fn early_cmdline_has_box() -> bool {
+    sys::mkdir(c"/proc", 0o755);
+    if mount(c"proc", c"/proc", c"proc", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, None).is_err() {
+        return false;
+    }
+    let is_box = std::fs::read_to_string("/proc/cmdline")
+        .map(|s| s.split_whitespace().any(|t| t == "kiri.box"))
+        .unwrap_or(false);
+    // SAFETY: `/proc` was just mounted in this single-threaded initramfs phase
+    // and `read_to_string` has already closed its file descriptor.
+    let _ = unsafe { libc::umount2(c"/proc".as_ptr(), 0) };
+    let _ = std::fs::remove_dir("/proc");
+    is_box
+}
+
 /// Re-roots PID 1 onto a tmpfs. The kernel refuses pivot_root while the
 /// current root is the initramfs, and containers need pivot_root (chroot
 /// alone can be escaped). This is what switch_root does for normal systems.
 fn leave_initramfs() -> io::Result<()> {
+    // Minimal `initramfs-box.cpio` omits ext4 tools entirely, so skip mounting
+    // `/proc` and staging/unlinking tools when `/sbin/e2fsck` is absent.
+    let has_fs_tools = std::path::Path::new("/sbin/e2fsck").exists();
+    let is_box = has_fs_tools && early_cmdline_has_box();
     sys::mkdir(c"/root", 0o755);
     mount(c"root", c"/root", c"tmpfs", 0, Some(c"mode=0755"))?;
     // /lib/modules for containers that bind it (kind does); the kernel has
@@ -403,7 +520,15 @@ fn leave_initramfs() -> io::Result<()> {
     for d in [c"/root/dev", c"/root/proc", c"/root/sys", c"/root/run", c"/root/tmp", c"/root/etc", c"/root/var", c"/root/lib", c"/root/lib/modules"] {
         sys::mkdir(d, 0o755);
     }
-    stage_boot_fs_tools_into_root();
+    // Sandbox microVMs have no ext4 data disk, so unlink the ~3.5 MiB ext4 tools
+    // directly from initramfs instead of copying and deleting them via `/root`.
+    if has_fs_tools {
+        if is_box {
+            discard_boot_fs_tools_in_initramfs();
+        } else {
+            stage_boot_fs_tools_into_root();
+        }
+    }
     // Free the initramfs copy of this binary; the running image stays mapped.
     let _ = std::fs::remove_file("/init");
     // SAFETY: plain path syscalls with valid NUL-terminated strings.
@@ -433,6 +558,81 @@ fn mount_kernel_filesystems() -> io::Result<()> {
     m(c"run", c"/run", c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV, Some(c"mode=0755"))?;
     m(c"tmp", c"/tmp", c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV, Some(c"mode=1777"))?;
     Ok(())
+}
+
+/// On a Linux host (including shared cloud VMs and WSL 2): isolated per-box
+/// runtime directory, private empty network namespace (`lo` only), and private
+/// per-box cgroup v2 subtree named after the box ID (never PID-reusable).
+/// Enforces strict cgroup v2 core controllers so memory/CPU/PID limits never
+/// fail open. Never touches `/var/lib/kiri`, host bridges, or other boxes.
+fn box_host_dirs(box_id: &str) -> io::Result<container::Paths> {
+    // SAFETY: umask only changes this process's file-creation mask.
+    unsafe { libc::umask(0o022) };
+    let data = std::env::var_os("KIRI_AGENT_DATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p != std::path::Path::new(DATA))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "KIRI_AGENT_DATA must be set to a dedicated per-box directory for --box",
+            )
+        })?;
+    // Move this sandbox agent into its own completely empty network namespace
+    // with ONLY `lo` up before binding `127.0.0.1:1044` or launching the box
+    // container. Host `AF_UNIX` control/egress sockets under `KIRI_AGENT_DIR`
+    // remain reachable across network namespaces, while the sandbox container
+    // has zero host network access, zero internet, and zero port conflicts.
+    // SAFETY: single-threaded process before serve_loop starts.
+    check(unsafe { libc::unshare(libc::CLONE_NEWNET) } as _, "unshare box netns")?;
+    sys::loopback_up()?;
+
+    let mkdir = |p: &std::path::Path, mode: u32| -> io::Result<()> {
+        std::fs::create_dir_all(p)?;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+    };
+    mkdir(&data, 0o700)?;
+    mkdir(&data.join("layers"), 0o700)?;
+    mkdir(&data.join("containers"), 0o700)?;
+    mkdir(&data.join("run"), 0o700)?;
+    mkdir(&data.join(".trash"), 0o700)?;
+
+    let cgroup_root = cgroup2_root()?;
+    let boxes_parent = ensure_cgroup_parent(&cgroup_root, "/kiri-boxes")?;
+    let box_cg = boxes_parent.join(format!("box-{box_id}"));
+    // Strict mode: fail closed unless ALL core cgroup v2 controllers (cpu,
+    // memory, pids) are actually enabled in `box_cg/cgroup.subtree_control`,
+    // regardless of what `cgroup.controllers` advertises (hybrid cgroup trees
+    // or stripped hosts must never silently fail open).
+    containers_cgroup_checked(&cgroup_root, &box_cg, true)?;
+    let missing = box_missing_core_subtree_controllers(&box_cg);
+    if !missing.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "cgroup v2 core controllers [{}] are unavailable under {}; refusing to start sandbox without resource limits",
+                missing.join(", "),
+                box_cg.display()
+            ),
+        ));
+    }
+    // Atomically record our per-box cgroup path so host-side teardown and
+    // orphan-reaper can always find it (never leaving a truncated record).
+    let cg_tmp = data.join("box.cgroup.tmp");
+    let cg_rec = data.join("box.cgroup");
+    std::fs::write(&cg_tmp, box_cg.as_os_str().as_encoded_bytes())?;
+    std::fs::rename(&cg_tmp, &cg_rec)?;
+
+    let paths = container::Paths {
+        layers: data.join("layers"),
+        containers: data.join("containers"),
+        cgroup: box_cg,
+        cgroup_root,
+        cgroup_strict: true,
+        run_dir: data.join("run"),
+        record_extra_cgroups: false,
+    };
+    std::env::set_current_dir(&paths.layers)?;
+    Ok(paths)
 }
 
 /// On a Linux host: images and containers under /var/lib/kiri, as in the
@@ -1312,6 +1512,17 @@ pub fn cgroup_missing_core_subtree_controllers(
         .any(|c| avail.iter().any(|a| a == c) && !active.iter().any(|a| a == c))
 }
 
+/// Core cgroup v2 controllers (`cpu`, `memory`, `pids`) missing from
+/// `dir/cgroup.subtree_control`, regardless of `cgroup.controllers`. Used by
+/// sandbox (`--box`) mode so missing/un-delegated controllers always fail closed.
+pub fn box_missing_core_subtree_controllers(dir: &std::path::Path) -> Vec<&'static str> {
+    let active = read_cgroup_controllers(dir, "cgroup.subtree_control").unwrap_or_default();
+    ["cpu", "memory", "pids"]
+        .into_iter()
+        .filter(|c| !active.iter().any(|a| a == c))
+        .collect()
+}
+
 /// Creates `kiri` and enables controllers on its parent and on `kiri`. Also
 /// called when a container starts and `kiri` vanished or lost controllers:
 /// systemd removes a stopped service's empty cgroups, and on a restart that
@@ -1499,41 +1710,76 @@ fn delegated(own: &std::path::Path, pids: &[String]) -> bool {
 /// Mounts the data disk (or a tmpfs without one), creates the layer and
 /// container directories and the cgroup that all containers live under.
 fn data_dirs() -> io::Result<container::Paths> {
+    let box_vm = agent::booted_as_box();
+    let erofs_hex = if box_vm { agent::erofs_layer_hex() } else { None };
     sys::mkdir(c"/var/lib", 0o755);
     sys::mkdir(c"/var/lib/kiri", 0o755);
-    if std::path::Path::new("/dev/vda").exists() {
-        match disk::prepare_before_mount(std::path::Path::new("/dev/vda")) {
-            Ok(Some(note)) => eprintln!("kiri-init: data disk: {note}"),
-            Ok(None) => {}
-            Err(e) => eprintln!("kiri-init: preparing data disk before mount: {e}"),
-        }
-    }
-    // noinit_itable: the disk is made with lazy inode tables; zeroing them in
-    // the background would only write gigabytes of zeros to the host.
-    let disk = mount(c"/dev/vda", c"/var/lib/kiri", c"ext4", libc::MS_NOATIME, Some(c"noinit_itable"));
-    cleanup_boot_fs_tools();
-    if let Err(ref e) = disk {
-        eprintln!("kiri-init: no data disk ({e}); keeping images in memory");
+    let has_vda = std::path::Path::new("/dev/vda").exists();
+    let disk = if box_vm && (!has_vda || erofs_hex.is_some()) {
+        cleanup_boot_fs_tools();
         mount(c"kiri", c"/var/lib/kiri", c"tmpfs", libc::MS_NOATIME, Some(c"mode=0755"))?;
+        if let Some(hex) = erofs_hex {
+            // Wait briefly for `/dev/vda` if virtio-blk registration is still completing.
+            let vda = std::path::Path::new("/dev/vda");
+            if !vda.exists() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                while !vda.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            let layers_root = PathBuf::from(DATA).join("layers");
+            let layer_dir = layers_root.join(hex);
+            std::fs::create_dir_all(&layer_dir)?;
+            let target = sys::cstr(&layer_dir)?;
+            mount(c"/dev/vda", &target, c"erofs", libc::MS_RDONLY | libc::MS_NOATIME, None)?;
+            std::fs::write(layers_root.join(format!("{hex}.done")), format!("sha256:{hex}\n"))?;
+        }
+        Err(io::Error::from_raw_os_error(libc::ENOENT))
     } else {
-        if let Err(e) = disk::grow() {
-            eprintln!("kiri-init: ERROR growing data disk: {e}");
+        if has_vda {
+            match disk::prepare_before_mount(std::path::Path::new("/dev/vda")) {
+                Ok(Some(note)) => eprintln!("kiri-init: data disk: {note}"),
+                Ok(None) => {}
+                Err(e) => eprintln!("kiri-init: preparing data disk before mount: {e}"),
+            }
         }
-        if let Some(kind) = sys::detect_readonly_fs(std::path::Path::new(DATA)) {
-            return Err(sys::readonly_storage_error(kind));
+        // noinit_itable: the disk is made with lazy inode tables; zeroing them in
+        // the background would only write gigabytes of zeros to the host.
+        let disk = mount(c"/dev/vda", c"/var/lib/kiri", c"ext4", libc::MS_NOATIME, Some(c"noinit_itable"));
+        if disk.is_ok() {
+            persist_fs_tools_to_disk();
         }
-    }
-    // The Mac's filesystem over virtiofs, for bind mounts.
+        cleanup_boot_fs_tools();
+        if let Err(ref e) = disk {
+            eprintln!("kiri-init: no data disk ({e}); keeping images in memory");
+            mount(c"kiri", c"/var/lib/kiri", c"tmpfs", libc::MS_NOATIME, Some(c"mode=0755"))?;
+        } else {
+            if let Err(e) = disk::grow() {
+                eprintln!("kiri-init: ERROR growing data disk: {e}");
+            }
+            if let Some(kind) = sys::detect_readonly_fs(std::path::Path::new(DATA)) {
+                return Err(sys::readonly_storage_error(kind));
+            }
+        }
+        disk
+    };
+    // The Mac's filesystem over virtiofs, for bind mounts (skipped when a
+    // mountless sandbox passes `kiri.nomac`).
     sys::mkdir(c"/mnt", 0o755);
     sys::mkdir(c"/mnt/mac", 0o755);
-    if let Err(e) = mount(c"kiri-mac", c"/mnt/mac", c"virtiofs", libc::MS_NOATIME, None) {
-        eprintln!("kiri-init: no Mac file share ({e}); bind mounts of Mac paths will fail");
-    } else if let Err(e) = mac_readahead() {
-        eprintln!("kiri-init: keeping the Mac file share's default read-ahead ({e})");
+    if !(box_vm && agent::has_no_mac_share()) {
+        if let Err(e) = mount(c"kiri-mac", c"/mnt/mac", c"virtiofs", libc::MS_NOATIME, None) {
+            eprintln!("kiri-init: no Mac file share ({e}); bind mounts of Mac paths will fail");
+        } else if let Err(e) = mac_readahead() {
+            eprintln!("kiri-init: keeping the Mac file share's default read-ahead ({e})");
+        }
     }
     // An x86-64 guest (Intel Macs, WSL2) runs amd64 binaries natively.
+    // Sandbox microVMs never attach a Rosetta share.
     #[cfg(target_arch = "aarch64")]
-    rosetta();
+    if !box_vm {
+        rosetta();
+    }
     std::fs::create_dir_all(format!("{DATA}/volumes"))?;
     let root = PathBuf::from(DATA);
     let trash = root.join(".trash");
@@ -1706,6 +1952,14 @@ fn power_off() -> ! {
     // SAFETY: sync and reboot take no pointers.
     unsafe {
         libc::sync();
+        // On x86_64 KVM without ACPI, LINUX_REBOOT_CMD_POWER_OFF falls back to
+        // `cli; hlt`, which KVM's in-kernel IRQCHIP absorbs indefinitely. When
+        // ACPI is absent, request keyboard-controller restart (`reboot=k`),
+        // which exits KVM immediately via i8042 port 0x64.
+        #[cfg(target_arch = "x86_64")]
+        if !std::path::Path::new("/sys/firmware/acpi").exists() {
+            libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+        }
         libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
     }
     // reboot only returns on failure; PID 1 must never exit.
@@ -2279,6 +2533,10 @@ mod node_arg_tests {
     fn only_node_or_keeper_is_taken_and_anything_else_is_refused() {
         assert_eq!(super::parse_args(args(&[])).unwrap(), super::InitMode::Default);
         assert_eq!(super::parse_args(args(&["--node"])).unwrap(), super::InitMode::Node);
+        assert_eq!(
+            super::parse_args(args(&["--box", "a1b2c3d4e5f6"])).unwrap(),
+            super::InitMode::Box { id: "a1b2c3d4e5f6".to_owned() }
+        );
         let valid_pod = "a".repeat(64);
         assert_eq!(
             super::parse_args(args(&["--keeper", &valid_pod])).unwrap(),
@@ -2288,6 +2546,10 @@ mod node_arg_tests {
             &["--nodes"][..],
             &["node"],
             &["--node", "--debug"],
+            &["--box"],
+            &["--box", "../escape"],
+            &["--box", "UPPER"],
+            &["--box", "a1b2c3", "extra"],
             &["--node", "--keeper", &valid_pod],
             &["--keeper"],
             &["--keeper", "not-64-hex"],
@@ -2341,5 +2603,34 @@ mod cgroup_parent_tests {
 
         let _ = std::fs::remove_dir_all(&outside);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn box_missing_core_subtree_controllers_fails_closed_even_when_controllers_empty() {
+        let dir = std::env::temp_dir().join(format!("kiri-box-cg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Empty cgroup.controllers and empty cgroup.subtree_control must fail closed.
+        std::fs::write(dir.join("cgroup.controllers"), "").unwrap();
+        std::fs::write(dir.join("cgroup.subtree_control"), "").unwrap();
+        assert_eq!(
+            super::box_missing_core_subtree_controllers(&dir),
+            vec!["cpu", "memory", "pids"]
+        );
+
+        // Missing memory controller alone must still fail closed.
+        std::fs::write(dir.join("cgroup.controllers"), "cpu pids\n").unwrap();
+        std::fs::write(dir.join("cgroup.subtree_control"), "cpu pids\n").unwrap();
+        assert_eq!(
+            super::box_missing_core_subtree_controllers(&dir),
+            vec!["memory"]
+        );
+
+        // All three present passes.
+        std::fs::write(dir.join("cgroup.subtree_control"), "cpu memory pids\n").unwrap();
+        assert!(super::box_missing_core_subtree_controllers(&dir).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

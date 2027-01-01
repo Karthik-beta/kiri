@@ -34,6 +34,39 @@ t("renders GPU Beta heading, devices, access row, check commands, and DRA comman
   if (!pane.querySelector('[data-gputest]')) throw new Error("missing Test GPU button");
   if (!pane.querySelector('[data-gpurefresh]')) throw new Error("missing Refresh button");
   if (!pane.querySelector('[data-gpudetect]')) throw new Error("missing Detect button");
+  const cmdLists = [...pane.querySelectorAll(".gpu-cmds")];
+  if (cmdLists.length < 2) throw new Error("expected Check from a container and Kubernetes DRA .gpu-cmds blocks");
+  for (const list of cmdLists) {
+    const ls = getComputedStyle(list);
+    if (parseFloat(ls.rowGap) < 8) throw new Error("expected .gpu-cmds row-gap >= 8px, got " + ls.rowGap);
+    if (parseFloat(ls.marginTop) < 10) throw new Error("expected .gpu-cmds margin-top >= 10px, got " + ls.marginTop);
+    for (const code of list.querySelectorAll(".sockhint code")) {
+      const cs = getComputedStyle(code);
+      if (parseFloat(cs.paddingTop) < 6 || parseFloat(cs.paddingBottom) < 6) {
+        throw new Error("expected .gpu-cmds code vertical padding >= 6px, got " + cs.paddingTop + "/" + cs.paddingBottom);
+      }
+      if (parseFloat(cs.paddingLeft) < 10 || parseFloat(cs.paddingRight) < 10) {
+        throw new Error("expected .gpu-cmds code horizontal padding >= 10px, got " + cs.paddingLeft + "/" + cs.paddingRight);
+      }
+    }
+  }
+
+  // Check from a container follows the active docker context:
+  // `docker run` when docker points at Kiri, `kiri run` when docker points elsewhere
+  // on standard Kiri, and `docker --context <ours> run` on a dev flavor.
+  const firstCmd = () => document.querySelector(".settings .pane .gpu-cmds .sockhint code")?.textContent || "";
+  const prevStatus = ui.status;
+  try {
+    kiri.on({ type: "status", version: "0.3.4", dev: false, app: "Kiri", ours: "kiri", context: "kiri" });
+    if (!firstCmd().startsWith("docker run ")) throw new Error("expected docker run when context=kiri, got: " + firstCmd());
+    kiri.on({ type: "status", version: "0.3.4", dev: false, app: "Kiri", ours: "kiri", context: "orbstack" });
+    if (!firstCmd().startsWith("kiri run ")) throw new Error("expected kiri run when docker points elsewhere, got: " + firstCmd());
+    kiri.on({ type: "status", version: "0.3.4", dev: true, app: "Kiri Glass", ours: "kiri-glass", context: "orbstack" });
+    if (!firstCmd().startsWith("docker --context kiri-glass run ")) throw new Error("expected docker --context kiri-glass run on dev flavor, got: " + firstCmd());
+  } finally {
+    ui.status = prevStatus;
+    render();
+  }
 });
 
 t("shows GPU isn't ready callout only for known kiri gpu remediation commands and refreshes cleanly", () => {

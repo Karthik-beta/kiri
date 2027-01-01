@@ -1433,11 +1433,128 @@ impl Store {
         Some(pin)
     }
 
+    /// Intermediate nested OCI index digests strictly between `root` and
+    /// `target` that lie on a stored path of length <= [`crate::oci::MAX_INDEX_DEPTH`]
+    /// from `root` to `target`. Uses a two-pass BFS (forward from `root`, reverse
+    /// from `target`) so each unique stored index blob is read at most once,
+    /// sibling leaf manifests are skipped without reading disk, shared indexes at
+    /// multiple depths are classified accurately, and sibling-platform nested
+    /// indexes are never leaked when one platform image is deleted.
+    fn nested_index_digests(&self, root: &str, target: &str) -> Vec<String> {
+        use std::collections::{HashMap, VecDeque};
+
+        let max_depth = crate::oci::MAX_INDEX_DEPTH;
+        let mut dist_from_root: HashMap<String, usize> = HashMap::new();
+        let mut rev_edges: HashMap<String, Vec<String>> = HashMap::new();
+        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+        dist_from_root.insert(root.to_owned(), 0);
+        queue.push_back((root.to_owned(), 0));
+
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= max_depth {
+                continue;
+            }
+            let Ok(bytes) = self.read_manifest(&cur) else { continue };
+            let Ok(m) = crate::oci::Manifest::parse(&bytes) else { continue };
+            if !m.is_index() {
+                continue;
+            }
+            for child in &m.manifests {
+                if child.digest == target {
+                    let parents = rev_edges.entry(target.to_owned()).or_default();
+                    if !parents.iter().any(|p| p == &cur) {
+                        parents.push(cur.clone());
+                    }
+                    continue;
+                }
+                if depth + 1 >= max_depth {
+                    continue;
+                }
+                if !child.media_type.is_empty() && !crate::oci::is_index(&child.media_type) {
+                    continue;
+                }
+                if self.blob_size(&child.digest).is_none() {
+                    continue;
+                }
+                let parents = rev_edges.entry(child.digest.clone()).or_default();
+                if !parents.iter().any(|p| p == &cur) {
+                    parents.push(cur.clone());
+                }
+                if !dist_from_root.contains_key(&child.digest) {
+                    dist_from_root.insert(child.digest.clone(), depth + 1);
+                    queue.push_back((child.digest.clone(), depth + 1));
+                }
+            }
+        }
+
+        let mut dist_to_target: HashMap<String, usize> = HashMap::new();
+        let mut rqueue: VecDeque<(String, usize)> = VecDeque::new();
+        dist_to_target.insert(target.to_owned(), 0);
+        rqueue.push_back((target.to_owned(), 0));
+
+        while let Some((cur, dist)) = rqueue.pop_front() {
+            if dist >= max_depth {
+                continue;
+            }
+            if let Some(parents) = rev_edges.get(&cur) {
+                for parent in parents {
+                    if !dist_to_target.contains_key(parent) {
+                        dist_to_target.insert(parent.clone(), dist + 1);
+                        rqueue.push_back((parent.clone(), dist + 1));
+                    }
+                }
+            }
+        }
+
+        let mut found: Vec<String> = dist_from_root
+            .into_iter()
+            .filter_map(|(digest, d_from)| {
+                if digest == root {
+                    return None;
+                }
+                let d_to = *dist_to_target.get(&digest)?;
+                (d_from + d_to <= max_depth).then_some(digest)
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Every blob digest `image` owns in this store, including any stored
+    /// intermediate nested OCI indexes between `image.index_digest` and
+    /// `image.digest`.
+    pub fn image_referenced_digests(&self, image: &Image) -> Vec<String> {
+        let mut out: Vec<String> = image.referenced_digests().map(str::to_owned).collect();
+        if let Some(root) = image.index_digest.as_deref()
+            && image.digest != image.config_digest
+        {
+            for d in self.nested_index_digests(root, &image.digest) {
+                if !out.iter().any(|existing| existing == &d) {
+                    out.push(d);
+                }
+            }
+        }
+        out
+    }
+
+    /// True if `digest` is `image`'s manifest, outermost index, or an
+    /// intermediate nested index leading from `image.index_digest` to `image.digest`.
+    pub fn image_owns_manifest_digest(&self, image: &Image, digest: &str) -> bool {
+        if image.digest == digest || image.index_digest.as_deref() == Some(digest) {
+            return true;
+        }
+        image.index_digest.as_deref().is_some_and(|root| {
+            image.digest != image.config_digest
+                && self.nested_index_digests(root, &image.digest).iter().any(|d| d == digest)
+        })
+    }
+
     /// Keeps every blob `image` references (config, raw manifest, multi-arch
-    /// index, and layers) from deletion until the returned pins are dropped.
+    /// and nested indexes, and layers) from deletion until the returned pins are dropped.
     pub fn hold_image(&self, image: &Image) -> Vec<Pin> {
+        let refs = self.image_referenced_digests(image);
         let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        image.referenced_digests().filter_map(|d| self.blob_path(d).ok()).map(Pin::take).collect()
+        refs.iter().filter_map(|d| self.blob_path(d).ok()).map(Pin::take).collect()
     }
 
     /// Removes the image and deletes blobs no remaining image uses and
@@ -1460,8 +1577,9 @@ impl Store {
         if self.has_index_damage_locked() {
             return;
         }
-        let in_use = |d: &str| images.iter().any(|i| i.referenced_digests().any(|r| r == d));
-        let unused: Vec<String> = gone.referenced_digests().filter(|d| !in_use(d)).map(str::to_owned).collect();
+        let gone_refs = self.image_referenced_digests(gone);
+        let in_use: std::collections::HashSet<String> = images.iter().flat_map(|i| self.image_referenced_digests(i)).collect();
+        let unused: Vec<String> = gone_refs.into_iter().filter(|d| !in_use.contains(d)).collect();
         let held = self.kept_elsewhere(&unused);
         let mut deleted = Vec::new();
         for d in unused.into_iter().filter(|d| !held.contains(d)) {
@@ -1482,7 +1600,7 @@ impl Store {
         if self.has_index_damage_locked() {
             return Ok(());
         }
-        if !images.iter().any(|i| i.referenced_digests().any(|r| r == digest)) && self.kept_elsewhere(&[digest.to_owned()]).is_empty() && self.remove_unpinned(digest) {
+        if !images.iter().any(|i| self.image_referenced_digests(i).iter().any(|r| r == digest)) && self.kept_elsewhere(&[digest.to_owned()]).is_empty() && self.remove_unpinned(digest) {
             let deleted = [digest.to_owned()];
             self.forget_diff_ids(&deleted);
             crate::compress::forget_gzip_meta(&self.root, &deleted);
@@ -1498,7 +1616,7 @@ impl Store {
         let Some(images) = self.db.try_read_non_mutating()? else {
             return Ok(false);
         };
-        let keep = build_keep_hexes(&images, keep_digests);
+        let keep = build_keep_hexes(self, &images, keep_digests);
         if let Ok(entries) = fs::read_dir(self.root.join("blobs/sha256")) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -1563,7 +1681,7 @@ impl Store {
         if self.has_index_damage_locked() {
             return Ok((0, 0));
         }
-        let keep = build_keep_hexes(&images, keep_digests);
+        let keep = build_keep_hexes(self, &images, keep_digests);
         let mut deleted = Vec::new();
         let mut deleted_hexes = Vec::new();
         let mut reclaimed = 0u64;
@@ -2213,12 +2331,11 @@ fn touch_file_mtime(path: &Path) -> io::Result<()> {
     }
 }
 
-fn build_keep_hexes(images: &[Image], keep_digests: &[String]) -> std::collections::HashSet<String> {
+fn build_keep_hexes(store: &Store, images: &[Image], keep_digests: &[String]) -> std::collections::HashSet<String> {
     let mut keep: std::collections::HashSet<String> = images
         .iter()
-        .flat_map(|i| i.referenced_digests())
-        .filter_map(|d| digest_hex(d).ok())
-        .map(str::to_ascii_lowercase)
+        .flat_map(|i| store.image_referenced_digests(i))
+        .filter_map(|d| digest_hex(&d).ok().map(str::to_ascii_lowercase))
         .collect();
     for d in keep_digests {
         if let Ok(hex) = digest_hex(d) {
@@ -2492,6 +2609,100 @@ mod tests {
         }
         assert!(store.find(&format!("other/node@{index}")).unwrap().is_none());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn nested_index_bfs_handles_many_siblings_and_multi_depth_shared_nodes() {
+        const INDEX: &str = "application/vnd.oci.image.index.v1+json";
+        const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+        let root_dir = std::env::temp_dir().join(format!("kiri-store-nested-bfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root_dir);
+        let store = Store::open(&root_dir).unwrap();
+        let put = |bytes: &[u8]| {
+            let mut w = store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let (cfg, cfg_sz) = put(b"{\"os\":\"linux\",\"architecture\":\"amd64\"}");
+        let leaf_bytes = format!(
+            "{{\"schemaVersion\":2,\"mediaType\":\"{MANIFEST}\",\"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"{cfg}\",\"size\":{cfg_sz}}},\"layers\":[]}}"
+        );
+        let (leaf, leaf_sz) = put(leaf_bytes.as_bytes());
+        let mk_idx = |entries: &[(&str, &str, u64)]| -> (String, u64) {
+            let arr: Vec<String> = entries
+                .iter()
+                .map(|(mt, d, sz)| format!("{{\"mediaType\":\"{mt}\",\"digest\":\"{d}\",\"size\":{sz}}}"))
+                .collect();
+            let doc = format!("{{\"schemaVersion\":2,\"mediaType\":\"{INDEX}\",\"manifests\":[{}]}}", arr.join(","));
+            put(doc.as_bytes())
+        };
+
+        // 1. 1,023 sibling leaf descriptors (MAX_CHILDREN - 1) before the nested index must not starve it during prune.
+        let (sib, sib_sz) = put(b"{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"size\":0},\"layers\":[]}");
+        let (inner, inner_sz) = mk_idx(&[(MANIFEST, &leaf, leaf_sz)]);
+        let mut many_entries: Vec<(&str, &str, u64)> = (0..1023).map(|_| (MANIFEST, sib.as_str(), sib_sz)).collect();
+        many_entries.push((INDEX, &inner, inner_sz));
+        let (many_root, _) = mk_idx(&many_entries);
+        let img = Image {
+            name: "many:1".into(),
+            digest: leaf.clone(),
+            index_digest: Some(many_root.clone()),
+            config_digest: cfg.clone(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/amd64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: RunConfig::default(),
+            mirror: None,
+        };
+        store.put_image(img.clone()).unwrap();
+        let _pins = store.hold_image(&img);
+        assert!(store.image_owns_manifest_digest(&img, &inner));
+        let _ = store.prune_unreferenced_blobs(&[]).unwrap();
+        assert!(store.blob_size(&inner).is_some(), "nested index after 1,023 siblings must survive prune");
+        drop(_pins);
+        store.remove_image("many:1").unwrap();
+
+        // 2. Shared node reachable on both a valid 4-hop branch (root -> a -> shared -> c1 -> leaf)
+        // and an over-depth 9-hop branch (root -> b1..b6 -> shared -> c1 -> leaf):
+        // valid branch nodes are kept, while all 9-hop-only nodes (b1..b6) are NOT retained.
+        let (c1, c1_sz) = mk_idx(&[(MANIFEST, &leaf, leaf_sz)]);
+        let (shared, shared_sz) = mk_idx(&[(INDEX, &c1, c1_sz)]);
+        let (a, a_sz) = mk_idx(&[(INDEX, &shared, shared_sz)]);
+        // Give `b6` a distinct content digest from `a` (extra unused entry) so the
+        // 9-hop branch is genuinely distinct from the 4-hop branch `root -> a -> shared -> c1 -> leaf`.
+        let (b6, b6_sz) = mk_idx(&[(INDEX, &shared, shared_sz), (MANIFEST, &sib, sib_sz)]);
+        let mut b_nodes = vec![b6.clone()];
+        let mut next = (b6, b6_sz);
+        for _ in 0..5 {
+            let (bd, bsz) = mk_idx(&[(INDEX, &next.0, next.1)]);
+            b_nodes.push(bd.clone());
+            next = (bd, bsz);
+        }
+        let b1 = next;
+        let (multi_root, _) = mk_idx(&[(INDEX, &a, a_sz), (INDEX, &b1.0, b1.1)]);
+        let img2 = Image {
+            name: "multi:1".into(),
+            digest: leaf.clone(),
+            index_digest: Some(multi_root.clone()),
+            config_digest: cfg.clone(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/amd64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: RunConfig::default(),
+            mirror: None,
+        };
+        let refs = store.image_referenced_digests(&img2);
+        for keep in [&a, &shared, &c1] {
+            assert!(refs.contains(keep), "valid 4-hop intermediate {keep} must be referenced");
+        }
+        for drop_b in &b_nodes {
+            assert!(!refs.contains(drop_b), "9-hop-only intermediate {drop_b} must not be referenced");
+        }
+        let _ = fs::remove_dir_all(&root_dir);
     }
 
     #[test]

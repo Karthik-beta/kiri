@@ -117,7 +117,11 @@ fn settings_path() -> Option<std::path::PathBuf> {
 }
 
 fn settings() -> Value {
-    settings_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+    settings_path()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
 }
 
 /// Returns `host_statvfs` capped by `vm_cap` when both are non-zero (macOS),
@@ -275,8 +279,10 @@ fn set_settings_with(
 ) -> Result<(), Error> {
     let before_limit = limit();
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
-    let mut s: Value = std::fs::read(path)
+    let mut s: Value = std::fs::symlink_metadata(path)
         .ok()
+        .filter(|m| m.file_type().is_file())
+        .and_then(|_| std::fs::read(path).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
@@ -299,8 +305,7 @@ fn set_settings_with(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(Error::Io)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, s.to_string()).and_then(|()| std::fs::rename(&tmp, path)).map_err(Error::Io)?;
+    kiri_image::jsonfile::replace(path, s.to_string().as_bytes(), kiri_image::jsonfile::Durable::Now).map_err(Error::Io)?;
     if limit() != before_limit && no_active_builds() {
         on_cache_change();
     }
@@ -532,6 +537,58 @@ pub(super) fn builder_host_net(engine: &Engine, id: &str) -> bool {
 /// is treated as stale.
 static WRITTEN: std::sync::Mutex<Option<std::sync::Arc<Registries>>> = std::sync::Mutex::new(None);
 
+/// The proxy variables and mirror endpoint for the builder's next start, or
+/// those it runs with: set with its config. Merged in at each start
+/// ([`add_proxy`]), so they are today's and never in `docker inspect`.
+static PROXY: Mutex<(Vec<String>, Option<String>)> = Mutex::new((Vec::new(), None));
+
+/// Ensure Kiri's local mirror is bypassed in `NO_PROXY` / `no_proxy` whenever
+/// any proxy variable is active on the builder, so BuildKit never routes local
+/// mirror fetches through an external proxy (even when buildx sets `HTTP_PROXY`
+/// alone with Kiri's daemon proxy disabled).
+fn ensure_mirror_in_no_proxy(env: &mut Vec<String>, mirror: &str) {
+    let has_proxy = env.iter().any(|e| {
+        e.split_once('=').is_some_and(|(k, v)| {
+            !v.is_empty() && (k.eq_ignore_ascii_case("HTTP_PROXY") || k.eq_ignore_ascii_case("HTTPS_PROXY"))
+        })
+    });
+    if !has_proxy || mirror.is_empty() {
+        return;
+    }
+    let mut found_no_proxy = false;
+    for entry in env.iter_mut() {
+        if let Some((k, v)) = entry.split_once('=')
+            && k.eq_ignore_ascii_case("NO_PROXY")
+        {
+            found_no_proxy = true;
+            if !v.split(',').any(|s| s.trim() == mirror) {
+                if v.is_empty() {
+                    *entry = format!("{k}={mirror}");
+                } else {
+                    *entry = format!("{k}={v},{mirror}");
+                }
+            }
+        }
+    }
+    if !found_no_proxy {
+        env.push(format!("NO_PROXY={mirror}"));
+        env.push(format!("no_proxy={mirror}"));
+    }
+}
+
+/// From a container's start: Kiri's builder reaches registries through the
+/// proxy pulls use. Variables set on the container itself win, while Kiri's
+/// mirror endpoint is always preserved in `NO_PROXY`.
+pub(super) fn add_proxy(engine: &Engine, id: &str, env: &mut Vec<String>) {
+    if engine.with(id, |c| c.name == container_name()).unwrap_or(false) && container_is_pinned(engine, id) {
+        let (proxy_env, mirror) = PROXY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        *env = super::buildports::step_env_with_proxy(env, proxy_env);
+        if let Some(m) = mirror.as_deref() {
+            ensure_mirror_in_no_proxy(env, m);
+        }
+    }
+}
+
 /// Whether a running builder's registry settings are not today's.
 fn is_stale(written: Option<&Registries>, current: &Registries) -> bool {
     written.is_none_or(|w| w != current)
@@ -543,6 +600,8 @@ fn write_config(engine: &Engine, id: &str) -> Result<(), Error> {
     let names = super::mirror::registry_names(engine);
     let host_net = builder_host_net(engine, id);
     let current = Registries::now(engine, &names, host_net);
+    *PROXY.lock().unwrap_or_else(|e| e.into_inner()) =
+        (super::proxy::builder_env(current.endpoint.as_deref()), current.endpoint.clone());
     let toml = config_toml(current.cache_limit, &super::mirror::config_for(engine, &current.config, &names, host_net));
     let archive = tar(&[("buildkit/", None), ("buildkit/buildkitd.toml", Some(toml.as_bytes()))]);
     let written = copy_in(engine, id, "/etc", &mut io::Cursor::new(archive));
@@ -644,9 +703,18 @@ const STOP_THEN_WRITE: [Step; 3] = [Step::Resume, Step::Stop, Step::Write];
 
 /// Whether the config the builder runs with is not today's: daemon.json
 /// edited by hand, or a new registry pulled into the store since it was written.
-fn stale_now(engine: &Engine) -> bool {
+fn config_stale(engine: &Engine) -> bool {
     let host_net = find(engine).is_some_and(|(id, _)| builder_host_net(engine, &id));
     is_stale(WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).as_deref(), &Registries::now(engine, &super::mirror::registry_names(engine), host_net))
+}
+
+/// [`config_stale`], or the proxy has changed. For a build about to start: the
+/// idle watch leaves the proxy out, since on a Mac asking for it runs `scutil`.
+fn stale_now(engine: &Engine) -> bool {
+    let host_net = find(engine).is_some_and(|(id, _)| builder_host_net(engine, &id));
+    let endpoint = super::mirror::upload_endpoint(engine, host_net);
+    let proxy = (super::proxy::builder_env(endpoint.as_deref()), endpoint);
+    config_stale(engine) || *PROXY.lock().unwrap_or_else(|e| e.into_inner()) != proxy
 }
 
 /// Whether a builder is restarted with today's config now: only one that is
@@ -666,7 +734,7 @@ fn refresh_if_stale(engine: &Engine) {
         Err(std::sync::TryLockError::WouldBlock) => return,
     };
     let Some((id, status)) = find(engine) else { return };
-    if restart_now(status == Status::Running, builder_busy(engine, &id), stale_now(engine)) {
+    if restart_now(status == Status::Running, builder_busy(engine, &id), config_stale(engine)) {
         stop_then_write(engine, &id);
     }
 }
@@ -911,7 +979,7 @@ pub fn watch(engine: Arc<Engine>) {
 
 /// Whether the idle watch restarts the builder for its config now.
 fn refresh_due(engine: &Engine, id: &str) -> bool {
-    restart_now(true, builder_busy(engine, id), stale_now(engine))
+    restart_now(true, builder_busy(engine, id), config_stale(engine))
 }
 
 /// A build in progress, for the idle watch.
@@ -2039,6 +2107,66 @@ mod tests {
         let created = create_for_buildx(&engine, &create_req).expect("intercepted").expect("created");
         let id = created["Id"].as_str().unwrap();
         assert!(builder_host_net(&engine, id), "builder container kept HostConfig.NetworkMode = host");
+
+        // Its start adds the proxy pulls use; what buildx set itself wins,
+        // while Kiri's mirror is still appended to an explicit NO_PROXY (#1531).
+        struct ResetProxy;
+        impl Drop for ResetProxy {
+            fn drop(&mut self) {
+                *PROXY.lock().unwrap_or_else(|e| e.into_inner()) = (Vec::new(), None);
+            }
+        }
+        {
+            let _ensure = ENSURE.lock().unwrap_or_else(|e| e.into_inner());
+            let _reset = ResetProxy;
+            *PROXY.lock().unwrap_or_else(|e| e.into_inner()) = (
+                vec![
+                    "HTTP_PROXY=http://10.9.9.9:1".into(),
+                    "HTTPS_PROXY=http://10.9.9.9:1".into(),
+                    "NO_PROXY=172.17.0.1:47391".into(),
+                ],
+                Some("172.17.0.1:47391".into()),
+            );
+            let given = engine.with(id, |c| c.spec.env.clone()).unwrap();
+            let mut env = given.clone();
+            add_proxy(&engine, id, &mut env);
+            assert_eq!(
+                env,
+                [
+                    given.as_slice(),
+                    &[
+                        "HTTPS_PROXY=http://10.9.9.9:1".to_owned(),
+                        "NO_PROXY=172.17.0.1:47391".to_owned(),
+                    ],
+                ]
+                .concat()
+            );
+            // User-provided NO_PROXY still receives Kiri's mirror endpoint.
+            let mut env_custom_np = vec!["NO_PROXY=.corp".to_owned()];
+            add_proxy(&engine, id, &mut env_custom_np);
+            assert!(
+                env_custom_np.contains(&"NO_PROXY=.corp,172.17.0.1:47391".to_owned()),
+                "{env_custom_np:?}"
+            );
+            assert!(
+                env_custom_np.contains(&"HTTPS_PROXY=http://10.9.9.9:1".to_owned()),
+                "{env_custom_np:?}"
+            );
+            // Explicit buildx HTTP_PROXY alone (with Kiri's proxy off) still gets mirror in NO_PROXY.
+            *PROXY.lock().unwrap_or_else(|e| e.into_inner()) = (Vec::new(), Some("172.17.0.1:47391".into()));
+            let mut env_buildx_only = vec!["HTTP_PROXY=http://10.0.0.1:3128".to_owned()];
+            add_proxy(&engine, id, &mut env_buildx_only);
+            assert!(
+                env_buildx_only.contains(&"NO_PROXY=172.17.0.1:47391".to_owned())
+                    && env_buildx_only.contains(&"no_proxy=172.17.0.1:47391".to_owned()),
+                "{env_buildx_only:?}"
+            );
+            engine.rename(id, "not-builder").unwrap();
+            let mut env = given.clone();
+            add_proxy(&engine, id, &mut env);
+            assert_eq!(env, given, "only Kiri's builder gets it");
+            engine.rename(id, &name).unwrap();
+        }
         assert!(create_for_buildx(&engine, &create_req).is_none(), "existing builder falls through to 409");
 
         drop(engine);
@@ -3068,5 +3196,32 @@ mod tests {
             assert!(matches!(Options::parse(&req), Err(Error::BadRequest(_))), "expected 400 for repeated {k}={v}");
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn builder_settings_save_syncs_and_ignores_temp_symlink() {
+        let dir = std::env::temp_dir().join(format!("kiri-builder-atomic-{}-{}", std::process::id(), super::super::engine::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("builder.json");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, path.with_extension("json.tmp")).unwrap();
+
+        let req = Request::internal("POST", "/kiri/builder", &[], br#"{"cache_gb":20,"native":true}"#.to_vec());
+        let before = kiri_image::jsonfile::syncs_here();
+        set_settings_with(&req, &path, || 0, || true, || {}).unwrap();
+        assert!(kiri_image::jsonfile::syncs_here() > before, "builder.json save must sync before rename");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["cache_gb"], 20);
+        assert_eq!(saved["native"], true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

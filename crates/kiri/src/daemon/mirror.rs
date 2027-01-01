@@ -1425,7 +1425,7 @@ fn lookup_with_engine(
                     let raw_pin = images
                         .iter()
                         .filter(in_repo)
-                        .any(|i| i.digest == reference || i.index_digest.as_deref() == Some(reference.as_str()))
+                        .any(|i| store.image_owns_manifest_digest(i, &reference))
                         .then(|| store.pin(&reference));
                     let repo_images: Vec<(Image, Vec<kiri_image::store::Pin>)> = images
                         .iter()
@@ -1522,7 +1522,7 @@ fn lookup_with_engine(
             (matching, pins, layer_pin)
         })
         .ok()?;
-    if repo_images.iter().any(|i| i.referenced_digests().any(|d| d == reference)) {
+    if repo_images.iter().any(|i| store.image_referenced_digests(i).iter().any(|d| *d == reference)) {
         let pin = store.pin(&reference);
         if let Ok(path) = store.verified_blob_path(&reference)
             && path.is_file()

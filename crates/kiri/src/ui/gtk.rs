@@ -76,6 +76,7 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
         return Ok(());
     }
     gtk::init().map_err(|e| io::Error::other(format!("no display to open the window on ({e})")))?;
+    let _session_bridge = crate::daemon::hostbridge::LinuxSessionBridge::start();
     let (tx, rx) = mpsc::channel();
     let engine_tx = tx.clone();
     let engine = std::thread::Builder::new().name("kiri-engine".into()).spawn(move || engine(rx, engine_tx))?;
@@ -296,7 +297,7 @@ fn make_webview(tx: mpsc::Sender<Cmd>, autostart: bool, view: Option<String>) ->
         settings.set_enable_write_console_messages_to_stdout(cfg!(debug_assertions));
     }
     let dark = match prefs()["theme"].as_str().unwrap_or("system") {
-        "dark" => true,
+        "dark" | "grey" => true,
         "light" => false,
         _ => desktop_dark(),
     };
@@ -599,13 +600,19 @@ pub(super) fn zoom() {
     });
 }
 
+pub(super) fn glass_capable() -> bool {
+    false
+}
+
+pub(super) fn set_glass(_enabled: bool) {}
+
 /// Settings → Appearance → Theme: GTK's dark variant for the title bar; the
 /// page follows through `prefers-color-scheme`. "system" follows the desktop.
 pub(super) fn set_appearance(theme: &str) {
     let theme = theme.to_owned();
     glib::MainContext::default().invoke(move || {
         let dark = match theme.as_str() {
-            "dark" => true,
+            "dark" | "grey" => true,
             "light" => false,
             _ => desktop_dark(),
         };
@@ -675,6 +682,88 @@ pub(super) fn pick_compose_file(title: &str, filters: &[String; 2], done: impl F
         yaml.add_pattern("*.yml");
         dialog.add_filter(names);
         dialog.add_filter(yaml);
+        let picked = if dialog.run() == gtk::ResponseType::Accept { dialog.filename() } else { None };
+        dialog.destroy();
+        done(picked);
+    });
+}
+
+/// New machine → Open file…: GTK's file chooser for container image archives
+/// (.tar, .tar.gz, .tgz), on GTK's main thread. `done` gets the path, or None.
+pub(super) fn pick_image_file(title: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
+    let title = title.to_owned();
+    glib::MainContext::default().invoke(move || {
+        let parent = WINDOW.with(|v| v.borrow().clone());
+        let dialog = gtk::FileChooserNative::new(Some(&title), parent.as_ref(), gtk::FileChooserAction::Open, None, None);
+        let archives = gtk::FileFilter::new();
+        archives.set_name(Some("Image archives (*.tar, *.tar.gz, *.tgz, *.tar.zst)"));
+        archives.add_pattern("*.tar");
+        archives.add_pattern("*.tar.gz");
+        archives.add_pattern("*.tgz");
+        archives.add_pattern("*.tar.zst");
+        dialog.add_filter(archives);
+        let picked = if dialog.run() == gtk::ResponseType::Accept { dialog.filename() } else { None };
+        dialog.destroy();
+        done(picked);
+    });
+}
+
+/// New machine → My own setup script…: GTK's file chooser for shell scripts.
+pub(super) fn pick_script_file(title: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
+    let title = title.to_owned();
+    glib::MainContext::default().invoke(move || {
+        let parent = WINDOW.with(|v| v.borrow().clone());
+        let dialog = gtk::FileChooserNative::new(Some(&title), parent.as_ref(), gtk::FileChooserAction::Open, None, None);
+        let sh = gtk::FileFilter::new();
+        sh.set_name(Some("Shell scripts (*.sh)"));
+        sh.add_pattern("*.sh");
+        let all = gtk::FileFilter::new();
+        all.set_name(Some("All files"));
+        all.add_pattern("*");
+        dialog.add_filter(sh);
+        dialog.add_filter(all);
+        let picked = if dialog.run() == gtk::ResponseType::Accept { dialog.filename() } else { None };
+        dialog.destroy();
+        done(picked);
+    });
+}
+
+/// New machine -> Import config (.yaml)...: GTK's file chooser for YAML configs.
+pub(super) fn pick_config_file(title: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
+    let title = title.to_owned();
+    glib::MainContext::default().invoke(move || {
+        let parent = WINDOW.with(|v| v.borrow().clone());
+        let dialog = gtk::FileChooserNative::new(Some(&title), parent.as_ref(), gtk::FileChooserAction::Open, None, None);
+        let yaml = gtk::FileFilter::new();
+        yaml.set_name(Some("Machine config (*.yaml, *.yml)"));
+        yaml.add_pattern("*.yaml");
+        yaml.add_pattern("*.yml");
+        let all = gtk::FileFilter::new();
+        all.set_name(Some("All files"));
+        all.add_pattern("*");
+        dialog.add_filter(yaml);
+        dialog.add_filter(all);
+        let picked = if dialog.run() == gtk::ResponseType::Accept { dialog.filename() } else { None };
+        dialog.destroy();
+        done(picked);
+    });
+}
+
+/// Machine Export: GTK's save dialog for choosing a `.tar` or `.tar.gz` output path.
+pub(super) fn pick_save_file(title: &str, default_name: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
+    let title = title.to_owned();
+    let default_name = default_name.to_owned();
+    glib::MainContext::default().invoke(move || {
+        let parent = WINDOW.with(|v| v.borrow().clone());
+        let dialog = gtk::FileChooserNative::new(Some(&title), parent.as_ref(), gtk::FileChooserAction::Save, None, None);
+        dialog.set_do_overwrite_confirmation(true);
+        dialog.set_current_name(&default_name);
+        let archives = gtk::FileFilter::new();
+        archives.set_name(Some("Machine archives (*.tar.gz, *.tar)"));
+        archives.add_pattern("*.tar.gz");
+        archives.add_pattern("*.tgz");
+        archives.add_pattern("*.tar");
+        dialog.add_filter(archives);
         let picked = if dialog.run() == gtk::ResponseType::Accept { dialog.filename() } else { None };
         dialog.destroy();
         done(picked);

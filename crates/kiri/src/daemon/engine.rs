@@ -654,7 +654,11 @@ pub fn resources_path() -> Option<std::path::PathBuf> {
 }
 
 pub fn resources() -> serde_json::Value {
-    resources_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(serde_json::Value::Null)
+    resources_path()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(serde_json::Value::Null)
 }
 
 /// Parses a boolean environment flag (`1`/`on`/`true`/`yes` or `0`/`off`/`false`/`no`).
@@ -1006,6 +1010,10 @@ pub struct RestartPolicy {
 pub struct Spec {
     pub image: String,
     pub image_id: String,
+    /// OCI platform of the image (`linux/amd64`, `linux/arm64`, `linux/arm/v7`, ...),
+    /// preserved so on-demand multi-arch emulation works even after image untagging.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub platform: String,
     pub entrypoint: Vec<String>,
     pub cmd: Vec<String>,
     pub env: Vec<String>,
@@ -1195,6 +1203,14 @@ pub struct Spec {
     pub process_label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mount_label: String,
+    /// Per-container writable-layer storage limit in bytes (`HostConfig.StorageOpt.size`).
+    /// Zero means shared unlimited engine/host storage.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub storage_bytes: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Normalizes an ExposedPorts key (`"53"`, `"53/UDP"`, `"132/sctp"`) to
@@ -1436,6 +1452,9 @@ impl Spec {
     /// containers (an error when the AppArmor profile it needs is not loaded).
     pub fn start_opts(&self, net_host: bool) -> Result<Vec<String>, Error> {
         let mut lines = self.guest_opts(net_host)?;
+        if self.storage_bytes > 0 {
+            lines.push(format!("storage\t{}", self.storage_bytes));
+        }
         let host = super::apparmor::host();
         if host.confines() {
             let loaded = |name: &str| super::apparmor::listed(&super::apparmor::loaded_profiles(), name);
@@ -1980,6 +1999,43 @@ fn rebind_bindings(ports: &[super::ports::Binding], bound: &[(super::ports::Bind
         .collect()
 }
 
+/// Reconstructs the exact previously bound listener set when rolling back a
+/// failed `set_ports` update, consuming each recorded `(orig, bound_ip, port)`
+/// entry independently of current `daemon.json` or network defaults. Preserves
+/// IPv4-only `0.0.0.0` (without widening to `::`), dual-stack `0.0.0.0` + `::`,
+/// duplicate ephemeral allocations, and partial listener sets.
+fn rebind_bound_exact(bound: &[(super::ports::Binding, String, u16)]) -> Vec<super::ports::Binding> {
+    bound
+        .iter()
+        .map(|(orig, bound_ip, bound_port)| super::ports::Binding {
+            container_port: orig.container_port,
+            proto: orig.proto.clone(),
+            host_ip: if bound_ip.is_empty() { orig.host_ip.clone() } else { bound_ip.clone() },
+            host_port: *bound_port,
+        })
+        .collect()
+}
+
+/// Restores each rolled-back listener's original spec `Binding` identity
+/// one-to-one after `rebind_bound_exact`, preserving the bound address and port.
+fn restore_bound_identities(
+    previous: &[(super::ports::Binding, String, u16)],
+    effective: &[super::ports::Binding],
+    rebound: &mut [(super::ports::Binding, String, u16)],
+) {
+    let mut used = vec![false; previous.len()];
+    for (binding, ..) in rebound {
+        if let Some(idx) = effective
+            .iter()
+            .enumerate()
+            .position(|(i, eff)| !used[i] && eff == binding)
+        {
+            used[idx] = true;
+            *binding = previous[idx].0.clone();
+        }
+    }
+}
+
 /// Restores the request identity after rebinding to allocated host ports.
 /// The address and port reported by the listener stay as bound.
 fn restore_binding_host_ports(
@@ -1995,17 +2051,30 @@ fn restore_binding_host_ports(
 }
 
 /// The host address a container's published ports without one of their own
-/// bind on `net` (its `host_binding_ipv4`); None off bridge networks or when
-/// every binding names its address. A bad stored value is an error, never
-/// every address.
-fn bridge_host_binding(net: Option<&super::network::Network>, ports: &[super::ports::Binding]) -> Result<Option<std::net::IpAddr>, String> {
+/// bind on: the bridge network's `host_binding_ipv4`, else the engine's
+/// `daemon.json` `"ip"`, else None (wildcard). Evaluated only when at least
+/// one binding omits `host_ip`. A bad network or daemon value fails closed,
+/// never silently binding every address.
+fn default_host_binding_with(
+    net: Option<&super::network::Network>,
+    ports: &[super::ports::Binding],
+    daemon_ip: impl FnOnce() -> Result<Option<std::net::IpAddr>, String>,
+) -> Result<Option<std::net::IpAddr>, String> {
     if !ports.iter().any(|b| b.host_ip.is_empty()) {
         return Ok(None);
     }
-    match net {
-        Some(n) if n.driver == "bridge" => n.host_binding_ip(),
-        _ => Ok(None),
+    if let Some(ip) = match net {
+        Some(n) if n.driver == "bridge" => n.host_binding_ip()?,
+        _ => None,
+    } {
+        return Ok(Some(ip));
     }
+    daemon_ip()
+}
+
+#[cfg(test)]
+fn bridge_host_binding(net: Option<&super::network::Network>, ports: &[super::ports::Binding]) -> Result<Option<std::net::IpAddr>, String> {
+    default_host_binding_with(net, ports, || Ok(None))
 }
 
 /// The guest IPv4 address that host-side port forwards for a running container
@@ -3444,6 +3513,28 @@ impl ContainerLink {
     }
 }
 
+struct MachinePortFwd {
+    host_port: u16,
+    shifted: bool,
+    target_ip: [u8; 4],
+    generation: (u64, u32),
+    fw: super::ports::Forwards,
+}
+
+const MACHINE_AUTOPORT_MIN: u16 = 1024;
+const MACHINE_AUTOPORTS_MAX_PER_MACHINE: usize = 128;
+const MACHINE_AUTOPORTS_MAX_TOTAL: usize = 512;
+
+#[derive(Default)]
+struct MachinePortsState {
+    forwarded: std::collections::BTreeMap<u16, MachinePortFwd>,
+    reach: Vec<u16>,
+    local: Vec<u16>,
+    /// Monotonic reconciliation revision; prevents stale concurrent probes from
+    /// overwriting newer port state within the same container generation.
+    rev: u64,
+}
+
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
     pub plugins: Arc<crate::plugins::Plugins>,
@@ -3473,6 +3564,8 @@ pub struct Engine {
     pub(super) pack_layer_fixture: OnceLock<PackLayerFixture>,
     #[cfg(test)]
     pub(super) guest_net_fixture: OnceLock<GuestNetFixture>,
+    #[cfg(test)]
+    daemon_ip_fixture: Mutex<Option<Result<Option<std::net::IpAddr>, String>>>,
     /// Unix seconds of the last API request; drives the idle sleep.
     last_activity: std::sync::atomic::AtomicU64,
     /// Operations in progress that hold the VM awake ([`Engine::hold_awake`]).
@@ -3626,6 +3719,12 @@ pub struct Engine {
     /// Shares of Kubernetes services and pods: the Mac port → its forward
     /// to a cluster address. They go when the cluster does.
     k8s_fwd: Mutex<HashMap<u16, super::ports::Forwards>>,
+    /// Automatic loopback-only localhost forwards for running Kiri machines:
+    /// container id → per-machine forwarded TCP ports and loopback-only ports.
+    machine_fwd: Mutex<HashMap<String, MachinePortsState>>,
+    /// Per-container lock serializing machine port reconciliation, cleanup,
+    /// autoports toggles, and network detach so stale operations never race.
+    machine_sync: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Engine ids of containerd tasks' containers, and who hears about them.
     owned: Mutex<std::collections::HashSet<String>>,
     owned_hooks: OnceLock<Arc<dyn OwnedHooks>>,
@@ -3861,6 +3960,8 @@ impl Engine {
             pack_layer_fixture: OnceLock::new(),
             #[cfg(test)]
             guest_net_fixture: OnceLock::new(),
+            #[cfg(test)]
+            daemon_ip_fixture: Mutex::new(None),
             last_activity: std::sync::atomic::AtomicU64::new(now_secs()),
             awake_holds: std::sync::atomic::AtomicUsize::new(0),
             sleeping: std::sync::atomic::AtomicBool::new(false),
@@ -3915,6 +4016,8 @@ impl Engine {
             k8s_lb: Mutex::new(HashMap::new()),
             k8s_routes: Mutex::new(None),
             k8s_fwd: Mutex::new(HashMap::new()),
+            machine_fwd: Mutex::new(HashMap::new()),
+            machine_sync: Mutex::new(HashMap::new()),
             owned: Mutex::default(),
             owned_hooks: OnceLock::new(),
             image_labels: Mutex::new(HashMap::new()),
@@ -3966,6 +4069,7 @@ impl Engine {
         engine.start_sleeper();
         engine.start_clock();
         engine.start_k8s_lb();
+        engine.start_machine_port_watcher();
         #[cfg(target_os = "macos")]
         super::watch::start(Arc::downgrade(&engine));
         #[cfg(target_os = "linux")]
@@ -4327,6 +4431,8 @@ impl Engine {
         }
         // SSH agent forwarding, for containers that mount /run/host-services/ssh-auth.sock.
         vm.listen(super::ports::SSH_AGENT_PORT, Box::new(super::ports::serve_ssh_agent))?;
+        // Opt-in machine host-integration bridge (--host-bridge: open URLs and clipboard).
+        vm.listen(kiri_proto::HOST_BRIDGE_PORT, Box::new(super::hostbridge::serve))?;
         // Per-container Apple Silicon GPU socket channel (`--gpus`, #356).
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         vm.listen(super::ports::GPU_BRIDGE_PORT, Box::new(super::ports::serve_gpu_bridge))?;
@@ -5002,6 +5108,645 @@ impl Engine {
     /// Closes a forward `k8s_forward` opened.
     pub fn k8s_unforward(&self, mac: u16) {
         self.k8s_fwd.lock().unwrap_or_else(|e| e.into_inner()).remove(&mac);
+    }
+
+    /// True iff `c` is a genuine Kiri machine: valid `dev.kiri.machine` label
+    /// matching its `machine-<name>` container name.
+    fn is_machine_container(c: &Container) -> bool {
+        c.spec
+            .labels
+            .get(crate::machine::LABEL)
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| crate::machine::valid_name(m) && c.name == crate::machine::container(m))
+    }
+
+    /// True unless the machine explicitly turned automatic localhost ports off.
+    fn machine_autoports_enabled(labels: &serde_json::Value) -> bool {
+        labels.get(crate::machine::LABEL_AUTOPORTS).and_then(|v| v.as_str()) != Some("off")
+    }
+
+    fn machine_sync_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        self.machine_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Drops any automatic localhost forwards held for `id` without acquiring
+    /// the per-machine sync lock (safe to call from the VM reader exit path)
+    /// and drops `Forwards` strictly outside all mutexes.
+    fn clear_machine_ports(&self, id: &str) {
+        let removed = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        drop(removed);
+    }
+
+    fn remove_machine_sync_lock(&self, id: &str) {
+        self.machine_sync.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    }
+
+    /// Collects live IPv4-loopback-reachable bound TCP
+    /// `container_port -> (host_port, loopback_only)` mappings from a running
+    /// container's active forwards. `loopback_only` is true only for explicit
+    /// `127.0.0.1` binds (excluding `0.0.0.0` wildcards, which on macOS can be
+    /// shadowed by a host process binding `127.0.0.1:<port>`).
+    fn explicit_tcp_ports(c: &Container) -> std::collections::BTreeMap<u16, (u16, bool)> {
+        let mut map = std::collections::BTreeMap::new();
+        if c.status != Status::Running {
+            return map;
+        }
+        let reaches_loopback_v4 = |addr: &str| matches!(addr.trim(), "" | "0.0.0.0" | "127.0.0.1");
+        if let Some(fw) = &c.forwards {
+            for (b, ip, hp) in &fw.bound {
+                let effective_ip = if ip.trim().is_empty() { b.host_ip.as_str() } else { ip.as_str() };
+                if b.proto == "tcp" && *hp > 0 && reaches_loopback_v4(effective_ip) {
+                    map.insert(b.container_port, (*hp, effective_ip.trim() == "127.0.0.1"));
+                }
+            }
+        }
+        map
+    }
+
+    /// Collects TCP host ports already bound by Kiri containers, k8s forwards,
+    /// or other machines so automatic machine forwarding never collides with
+    /// or shadows them.
+    fn kiri_reserved_tcp_ports(&self) -> std::collections::HashSet<u16> {
+        let mut used = std::collections::HashSet::new();
+        {
+            let st = self.lock();
+            for c in st.containers.values() {
+                if let Some(fw) = &c.forwards {
+                    for (b, _, hp) in &fw.bound {
+                        if b.proto == "tcp" && *hp > 0 {
+                            used.insert(*hp);
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let map = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in map.values() {
+                for fwd in entry.forwarded.values() {
+                    if fwd.host_port > 0 {
+                        used.insert(fwd.host_port);
+                    }
+                }
+            }
+        }
+        {
+            let k8s = self.k8s_fwd.lock().unwrap_or_else(|e| e.into_inner());
+            for &hp in k8s.keys() {
+                if hp > 0 {
+                    used.insert(hp);
+                }
+            }
+        }
+        used
+    }
+
+    /// Binds a single machine TCP port on 127.0.0.1 only without displacing Kiri's
+    /// domain router or shadowing any host wildcard (`0.0.0.0` / `::`) listener:
+    /// tries `cport` first, then `cport+1..=cport+100`, then an ephemeral port.
+    /// Retries only on genuine bind conflicts (`AddrInUse` / `PermissionDenied`).
+    fn bind_machine_port(
+        vm: &Arc<super::vmlink::VmLink>,
+        id: &str,
+        ip: [u8; 4],
+        generation: (u64, u32),
+        cport: u16,
+        reserved: &std::collections::HashSet<u16>,
+    ) -> Option<MachinePortFwd> {
+        let try_bind = |host_port: u16| {
+            if host_port > 0 && (reserved.contains(&host_port) || super::ports::loopback_v4_port_conflicts(host_port)) {
+                return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("port {host_port} is already in use")));
+            }
+            let b = super::ports::Binding { container_port: cport, proto: "tcp".into(), host_ip: "127.0.0.1".into(), host_port };
+            super::ports::start_no_preempt(vm.clone(), &format!("machine-{}-{cport}", &id[..id.len().min(12)]), &[b], ip, None)
+        };
+        let is_conflict = |e: &io::Error| {
+            matches!(e.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied)
+                || e.to_string().contains("port is already allocated")
+                || e.to_string().contains("address already in use")
+        };
+        match try_bind(cport) {
+            Ok(fw) => {
+                let bound = fw.bound.first().map(|(_, _, p)| *p).unwrap_or(cport);
+                return Some(MachinePortFwd { host_port: bound, shifted: bound != cport, target_ip: ip, generation, fw });
+            }
+            Err(e) if !is_conflict(&e) => return None,
+            Err(_) => {}
+        }
+        for offset in 1u16..=100 {
+            let Some(cand) = cport.checked_add(offset) else { break };
+            match try_bind(cand) {
+                Ok(fw) => {
+                    let bound = fw.bound.first().map(|(_, _, p)| *p).unwrap_or(cand);
+                    return Some(MachinePortFwd { host_port: bound, shifted: true, target_ip: ip, generation, fw });
+                }
+                Err(e) if !is_conflict(&e) => return None,
+                Err(_) => {}
+            }
+        }
+        let fw = try_bind(0).ok()?;
+        let bound = fw.bound.first().map(|(_, _, p)| *p).unwrap_or(0);
+        if bound == 0 {
+            drop(fw);
+            return None;
+        }
+        Some(MachinePortFwd { host_port: bound, shifted: true, target_ip: ip, generation, fw })
+    }
+
+    fn machine_ports_json(
+        autoports: bool,
+        explicit_map: &std::collections::BTreeMap<u16, (u16, bool)>,
+        state: Option<&MachinePortsState>,
+    ) -> serde_json::Value {
+        let mut rows: std::collections::BTreeMap<u16, serde_json::Value> = std::collections::BTreeMap::new();
+        for (&cp, &(hp, loopback_only)) in explicit_map {
+            rows.insert(
+                cp,
+                serde_json::json!({
+                    "port": cp,
+                    "host_port": hp,
+                    "shifted": false,
+                    "local": false,
+                    "explicit": true,
+                    "shareable": loopback_only,
+                }),
+            );
+        }
+        if let Some(entry) = state {
+            for (&cp, fwd) in &entry.forwarded {
+                rows.entry(cp).or_insert_with(|| {
+                    serde_json::json!({
+                        "port": cp,
+                        "host_port": fwd.host_port,
+                        "shifted": fwd.shifted,
+                        "local": false,
+                        "explicit": false,
+                        "shareable": true,
+                    })
+                });
+            }
+            for &cp in &entry.reach {
+                rows.entry(cp).or_insert_with(|| {
+                    serde_json::json!({
+                        "port": cp,
+                        "host_port": serde_json::Value::Null,
+                        "shifted": false,
+                        "local": false,
+                        "explicit": false,
+                        "shareable": false,
+                    })
+                });
+            }
+            for &cp in &entry.local {
+                rows.entry(cp).or_insert_with(|| {
+                    serde_json::json!({
+                        "port": cp,
+                        "host_port": serde_json::Value::Null,
+                        "shifted": false,
+                        "local": true,
+                        "explicit": false,
+                        "shareable": false,
+                    })
+                });
+            }
+        }
+        serde_json::json!({"auto": autoports, "ports": rows.into_values().collect::<Vec<_>>()})
+    }
+
+    /// Pure read-only snapshot of a machine's ports (used by `GET /kiri/machines/{id}/ports`).
+    /// Never mutates sockets or wakes a sleeping VM.
+    pub fn machine_ports_snapshot(&self, key: &str) -> Result<serde_json::Value, Error> {
+        let id = self.resolve(key)?;
+        let (is_machine, autoports, explicit_map) = {
+            let st = self.lock();
+            let c = st.containers.get(&id).ok_or_else(|| gone(&id))?;
+            (
+                Self::is_machine_container(c),
+                Self::machine_autoports_enabled(&c.spec.labels),
+                Self::explicit_tcp_ports(c),
+            )
+        };
+        if !is_machine {
+            return Err(Error::BadRequest("not a Kiri machine".into()));
+        }
+        let map = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Self::machine_ports_json(autoports, &explicit_map, map.get(&id)))
+    }
+
+    /// Reconciles automatic loopback-only port forwards for one machine,
+    /// serialized per container and revalidated against running generation,
+    /// reconciliation revision, current forwarding target IP, autoports setting,
+    /// and explicit bindings. Never holds the per-machine lock across VM RPCs
+    /// (`listening`) so the VM reader's exit path can never deadlock.
+    pub fn sync_machine_ports(&self, key: &str) -> Result<serde_json::Value, Error> {
+        let id = self.resolve(key)?;
+
+        let snapshot = || -> Result<(bool, bool, bool, Option<[u8; 4]>, (u64, u32), std::collections::BTreeMap<u16, (u16, bool)>), Error> {
+            let st = self.lock();
+            let nets = self.lock_networks();
+            let c = st.containers.get(&id).ok_or_else(|| gone(&id))?;
+            let is_machine = Self::is_machine_container(c);
+            let running = c.status == Status::Running;
+            let autoports = Self::machine_autoports_enabled(&c.spec.labels);
+            let target_ip = resolve_forwarding_target(c, &nets, cfg!(target_os = "linux")).map(|t| t.ip);
+            let generation = (c.exits, c.pid);
+            let explicit_map = Self::explicit_tcp_ports(c);
+            Ok((is_machine, running, autoports, target_ip, generation, explicit_map))
+        };
+
+        let (is_machine, running, autoports, target_ip, generation, explicit_map) = snapshot()?;
+        if !is_machine {
+            self.clear_machine_ports(&id);
+            return Err(Error::BadRequest("not a Kiri machine".into()));
+        }
+        if !running {
+            self.clear_machine_ports(&id);
+            return Ok(Self::machine_ports_json(autoports, &explicit_map, None));
+        }
+
+        // Stamp a monotonic revision before probing so a slow earlier probe
+        // cannot overwrite observations from a newer reconciliation.
+        let my_rev = {
+            let mut map = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(id.clone()).or_default();
+            entry.rev = entry.rev.wrapping_add(1);
+            entry.rev
+        };
+
+        // Handle disabled autoports or detached network BEFORE probing the guest,
+        // so a transient probe failure can never leave stale listeners open.
+        if !autoports || target_ip.is_none() {
+            let sync = self.machine_sync_lock(&id);
+            let _guard = sync.lock().unwrap_or_else(|e| e.into_inner());
+            let stale: Vec<MachinePortFwd> = {
+                let mut map = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+                map.get_mut(&id)
+                    .map(|entry| std::mem::take(&mut entry.forwarded).into_values().collect())
+                    .unwrap_or_default()
+            };
+            drop(stale);
+            drop(_guard);
+            // Best-effort refresh of passive listening ports for display only,
+            // revalidating revision and state before publishing.
+            if let Ok((reach, local)) = self.listening(&id) {
+                if let Ok((still_m, still_run, _, _, cur_gen, _)) = snapshot()
+                    && still_m
+                    && still_run
+                    && cur_gen == generation
+                {
+                    let mut map = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = map.get_mut(&id)
+                        && entry.rev == my_rev
+                    {
+                        entry.reach = reach;
+                        entry.local = local;
+                    }
+                }
+            }
+            let map = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(Self::machine_ports_json(autoports, &explicit_map, map.get(&id)));
+        }
+
+        // Probe guest listening sockets OUTSIDE the per-machine sync lock so the VM
+        // reader thread is never blocked waiting on us. Preserve existing forwards on
+        // transient listening probe failure instead of tearing them down.
+        let Ok((reach, local)) = self.listening(&id) else {
+            let map = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(Self::machine_ports_json(autoports, &explicit_map, map.get(&id)));
+        };
+
+        let sync = self.machine_sync_lock(&id);
+        let _guard = sync.lock().unwrap_or_else(|e| e.into_inner());
+        let (is_machine, running, autoports, target_ip, cur_gen, explicit_map) = match snapshot() {
+            Ok(s) => s,
+            Err(e) => {
+                // Container was removed while `listening()` was in flight: drop the
+                // guard and prune the newly recreated sync entry if no one else holds it.
+                drop(_guard);
+                let mut locks = self.machine_sync.lock().unwrap_or_else(|e| e.into_inner());
+                if locks.get(&id).is_some_and(|arc| Arc::strong_count(arc) == 2 && Arc::ptr_eq(arc, &sync)) {
+                    locks.remove(&id);
+                }
+                return Err(e);
+            }
+        };
+        if !is_machine || !running {
+            self.clear_machine_ports(&id);
+            return Ok(Self::machine_ports_json(autoports, &explicit_map, None));
+        }
+        if !autoports || target_ip.is_none() {
+            let stale: Vec<MachinePortFwd> = {
+                let mut map = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = map.entry(id.clone()).or_default();
+                if entry.rev == my_rev {
+                    entry.reach = reach;
+                    entry.local = local;
+                }
+                std::mem::take(&mut entry.forwarded).into_values().collect()
+            };
+            drop(stale);
+            let map = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(Self::machine_ports_json(autoports, &explicit_map, map.get(&id)));
+        }
+        if cur_gen != generation {
+            let map = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(Self::machine_ports_json(autoports, &explicit_map, map.get(&id)));
+        }
+        {
+            let map = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&id).is_some_and(|e| e.rev != my_rev) {
+                return Ok(Self::machine_ports_json(autoports, &explicit_map, map.get(&id)));
+            }
+        }
+
+        let ip = target_ip.expect("checked Some above");
+        if let Some(vm) = self.awake_container_link(&id).and_then(|l| l.as_vm().cloned()) {
+            let reach_set: std::collections::HashSet<u16> = reach.iter().copied().collect();
+            let (stale, missing): (Vec<MachinePortFwd>, Vec<u16>) = {
+                let mut map = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+                let total_existing: usize = map.values().map(|e| e.forwarded.len()).sum();
+                let entry = map.entry(id.clone()).or_default();
+                if entry.rev != my_rev {
+                    return Ok(Self::machine_ports_json(autoports, &explicit_map, Some(entry)));
+                }
+                let mut stale = Vec::new();
+                let drop_keys: Vec<u16> = entry
+                    .forwarded
+                    .iter()
+                    .filter(|(p, fwd)| {
+                        !reach_set.contains(p)
+                            || **p < MACHINE_AUTOPORT_MIN
+                            || explicit_map.contains_key(p)
+                            || fwd.target_ip != ip
+                            || fwd.fw.target_ip != ip
+                            || fwd.generation != cur_gen
+                    })
+                    .map(|(&p, _)| p)
+                    .collect();
+                for k in drop_keys {
+                    if let Some(fw) = entry.forwarded.remove(&k) {
+                        stale.push(fw);
+                    }
+                }
+                let per_room = MACHINE_AUTOPORTS_MAX_PER_MACHINE.saturating_sub(entry.forwarded.len());
+                let total_room = MACHINE_AUTOPORTS_MAX_TOTAL.saturating_sub(total_existing.saturating_sub(stale.len()));
+                let cap = per_room.min(total_room);
+                let missing: Vec<u16> = reach
+                    .iter()
+                    .copied()
+                    .filter(|p| {
+                        *p >= MACHINE_AUTOPORT_MIN
+                            && !explicit_map.contains_key(p)
+                            && !entry.forwarded.contains_key(p)
+                    })
+                    .take(cap)
+                    .collect();
+                entry.reach = reach.clone();
+                entry.local = local.clone();
+                (stale, missing)
+            };
+            // Drop stale Forwards outside the map mutex.
+            drop(stale);
+
+            let mut reserved = self.kiri_reserved_tcp_ports();
+            for cport in missing {
+                if let Some(fwd) = Self::bind_machine_port(&vm, &id, ip, cur_gen, cport, &reserved) {
+                    // Atomically revalidate running state, generation, revision,
+                    // target IP, and autoports under `self.lock()` + `self.lock_networks()`
+                    // while inserting into `machine_fwd`.
+                    if vm.is_disconnected() {
+                        drop(fwd);
+                        break;
+                    }
+                    let bound_hp = fwd.host_port;
+                    let old_fwd = {
+                        let st = self.lock();
+                        let nets = self.lock_networks();
+                        let still_valid = st.containers.get(&id).is_some_and(|c| {
+                            Self::is_machine_container(c)
+                                && c.status == Status::Running
+                                && Self::machine_autoports_enabled(&c.spec.labels)
+                                && resolve_forwarding_target(c, &nets, cfg!(target_os = "linux")).map(|t| t.ip) == Some(ip)
+                                && (c.exits, c.pid) == cur_gen
+                                && !Self::explicit_tcp_ports(c).contains_key(&cport)
+                        });
+                        if still_valid {
+                            let mut map = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+                            let total_now: usize = map.values().map(|e| e.forwarded.len()).sum();
+                            let entry = map.entry(id.clone()).or_default();
+                            if entry.rev == my_rev
+                                && entry.forwarded.len() < MACHINE_AUTOPORTS_MAX_PER_MACHINE
+                                && total_now < MACHINE_AUTOPORTS_MAX_TOTAL
+                            {
+                                Ok(entry.forwarded.insert(cport, fwd))
+                            } else {
+                                Err(fwd)
+                            }
+                        } else {
+                            Err(fwd)
+                        }
+                    };
+                    // Drop any replaced or rejected `Forwards` strictly outside all locks.
+                    match old_fwd {
+                        Ok(old) => {
+                            reserved.insert(bound_hp);
+                            drop(old);
+                        }
+                        Err(rejected) => {
+                            drop(rejected);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let map = self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Self::machine_ports_json(autoports, &explicit_map, map.get(&id)))
+    }
+
+    /// Enables or disables automatic localhost port forwarding for a machine.
+    pub fn set_machine_autoports(&self, key: &str, enabled: bool) -> Result<serde_json::Value, Error> {
+        let id = self.resolve(key)?;
+        {
+            let mut st = self.lock();
+            let c = st.containers.get_mut(&id).ok_or_else(|| gone(&id))?;
+            if !Self::is_machine_container(c) {
+                return Err(Error::BadRequest("not a Kiri machine".into()));
+            }
+            if let Some(labels) = c.spec.labels.as_object_mut() {
+                labels.insert(
+                    crate::machine::LABEL_AUTOPORTS.to_owned(),
+                    serde_json::Value::String(if enabled { "on" } else { "off" }.to_owned()),
+                );
+            }
+        }
+        self.save();
+        self.emit_container("update", &id, &[]);
+        self.sync_machine_ports(&id)
+    }
+
+    /// Updates a machine's CPU/memory/storage limits (supporting explicit clearing
+    /// to unlimited for CPU/memory, and growing for storage), restart policy, and
+    /// autoports setting in one validated host-only call.
+    /// Serialized per machine so concurrent edits never lose updates.
+    pub fn update_machine_settings(
+        &self,
+        key: &str,
+        cpus: Option<Option<f64>>,
+        memory_mb: Option<Option<u64>>,
+        storage_mb: Option<u64>,
+        auto_start: Option<bool>,
+        autoports: Option<bool>,
+    ) -> Result<(), Error> {
+        let id = self.resolve_after_start(key)?;
+        {
+            let st = self.lock();
+            let c = st.containers.get(&id).ok_or_else(|| gone(&id))?;
+            if !Self::is_machine_container(c) {
+                return Err(Error::BadRequest("not a Kiri machine".into()));
+            }
+        }
+        {
+            let sync = self.machine_sync_lock(&id);
+            let _guard = sync.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut limits, cur_storage, ever_started) = {
+                let st = self.lock();
+                let c = st.containers.get(&id).ok_or_else(|| gone(&id))?;
+                if !Self::is_machine_container(c) {
+                    return Err(Error::BadRequest("not a Kiri machine".into()));
+                }
+                (c.spec.limits.clone(), c.spec.storage_bytes, c.started.is_some())
+            };
+            let next_storage: Option<(u64, u64)> = if let Some(mb) = storage_mb {
+                if mb < 64 {
+                    return Err(Error::BadRequest("storage limit must be at least 64 MB".into()));
+                }
+                let bytes = mb
+                    .checked_mul(1024 * 1024)
+                    .filter(|&b| b <= (16u64 << 40))
+                    .ok_or_else(|| Error::BadRequest("storage limit is too large".into()))?;
+                if cur_storage == 0 {
+                    return Err(Error::BadRequest(
+                        "cannot add a storage limit to an existing machine without recreating it".into(),
+                    ));
+                }
+                if bytes < cur_storage {
+                    return Err(Error::BadRequest("storage limit can only be increased, not reduced".into()));
+                }
+                (bytes > cur_storage).then_some((mb, bytes))
+            } else {
+                None
+            };
+            let mut changed_limits = false;
+            if let Some(c_opt) = cpus {
+                changed_limits = true;
+                // Store only canonical `nano_cpus` (never mutually conflicting
+                // NanoCpus + CpuPeriod/CpuQuota); `Limits::wire()` derives the
+                // cgroup quota/period from `nano_cpus` and treats 0 as unlimited.
+                match c_opt {
+                    Some(n) if n.is_finite() && (0.1..=1024.0).contains(&n) => {
+                        limits.nano_cpus = (n * 1_000_000_000.0).round() as i64;
+                        limits.cpu_period = 0;
+                        limits.cpu_quota = 0;
+                    }
+                    Some(_) => return Err(Error::BadRequest("CPU limit must be between 0.1 and 1024".into())),
+                    None => {
+                        limits.nano_cpus = 0;
+                        limits.cpu_quota = 0;
+                        limits.cpu_period = 0;
+                    }
+                }
+            }
+            if let Some(m_opt) = memory_mb {
+                changed_limits = true;
+                match m_opt {
+                    Some(mb) if mb >= 128 => {
+                        let bytes = mb
+                            .checked_mul(1024 * 1024)
+                            .filter(|&b| b <= i64::MAX as u64)
+                            .ok_or_else(|| Error::BadRequest("memory limit is too large".into()))?;
+                        limits.memory_max = bytes;
+                        // Only adjust memory_swap when a finite swap limit would fall below the new memory limit.
+                        if limits.memory_swap > 0 && (limits.memory_swap as u64) < bytes {
+                            limits.memory_swap = -1;
+                        }
+                    }
+                    Some(_) => return Err(Error::BadRequest("memory limit must be at least 128 MB".into())),
+                    None => {
+                        limits.memory_max = 0;
+                        limits.memory_swap = 0;
+                    }
+                }
+            }
+            let restart = auto_start.map(|on| RestartPolicy { name: if on { "unless-stopped".into() } else { "no".into() }, max_retries: 0 });
+            if changed_limits || restart.is_some() {
+                self.update(&id, limits, restart)?;
+            }
+            if let Some((mb, new_bytes)) = next_storage {
+                if ever_started {
+                    let _awake = self.hold_awake();
+                    self.vm()?.resize_disk(&id, new_bytes).map_err(|e| self.map_guest_rofs_io(e, false))?;
+                }
+                {
+                    let mut st = self.lock();
+                    let c = st.containers.get_mut(&id).ok_or_else(|| gone(&id))?;
+                    c.spec.storage_bytes = new_bytes;
+                    if let Some(labels) = c.spec.labels.as_object_mut() {
+                        labels.insert(
+                            crate::machine::LABEL_STORAGE.to_owned(),
+                            serde_json::Value::String(mb.to_string()),
+                        );
+                    }
+                }
+                self.save();
+                self.emit_container("update", &id, &[]);
+            }
+        }
+        if let Some(on) = autoports {
+            self.set_machine_autoports(&id, on)?;
+        }
+        Ok(())
+    }
+
+    /// Background watcher that keeps automatic loopback port forwards synced for
+    /// running Kiri machines. Does nothing when no machine is running and never
+    /// wakes a sleeping VM.
+    fn start_machine_port_watcher(self: &Arc<Self>) {
+        let me = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("kiri-machine-ports".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let Some(engine) = me.upgrade() else { return };
+            let running_machines: Vec<String> = {
+                let st = engine.lock();
+                let nets = engine.lock_networks();
+                st.containers
+                    .values()
+                    .filter(|c| {
+                        c.status == Status::Running
+                            && Self::is_machine_container(c)
+                            && resolve_forwarding_target(c, &nets, cfg!(target_os = "linux")).is_some()
+                    })
+                    .map(|c| c.id.clone())
+                    .collect()
+            };
+            let active_set: std::collections::HashSet<&str> = running_machines.iter().map(String::as_str).collect();
+            let gone_ids: Vec<String> = {
+                let map = engine.machine_fwd.lock().unwrap_or_else(|e| e.into_inner());
+                map.keys().filter(|k| !active_set.contains(k.as_str())).cloned().collect()
+            };
+            for gid in gone_ids {
+                engine.clear_machine_ports(&gid);
+            }
+            for id in running_machines {
+                let _ = engine.sync_machine_ports(&id);
+            }
+        });
     }
 
     fn start_sleeper(self: &Arc<Self>) {
@@ -6050,6 +6795,7 @@ impl Engine {
                         drop(st);
                         // Closing listeners joins their threads: never under the lock.
                         drop(closed_ports);
+                        self.clear_machine_ports(id);
                         continue;
                     }
                     let mut restart_in = None;
@@ -6129,6 +6875,10 @@ impl Engine {
                     drop(st);
                     break (restart_in, persist, exited_name, actor, start_owed, remove, anon, removed_log, removed_layers, touched_volumes);
                 };
+                self.clear_machine_ports(id);
+                if remove {
+                    self.remove_machine_sync_lock(id);
+                }
                 // Relieve the balloon and log the exit outside `self.state` so
                 // neither `memory_target`, `link` nor `stopping_ops` is ever
                 // nested under it, and before the exit is reported to waiters.
@@ -6390,6 +7140,8 @@ impl Engine {
                 if is_agent {
                     self.k8s_lb.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     self.k8s_fwd.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    let dropped = std::mem::take(&mut *self.machine_fwd.lock().unwrap_or_else(|e| e.into_inner()));
+                    drop(dropped);
                     self.k8s_routes.lock().unwrap_or_else(|e| e.into_inner()).take();
                     *self.uplink.lock().unwrap_or_else(|e| e.into_inner()) = serde_json::Value::Null;
                     self.memory_used.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -6959,7 +7711,7 @@ impl Engine {
     pub(super) fn image_pinned_for_platform(
         &self,
         name: &str,
-        platform: Option<&(String, String, Option<String>)>,
+        platform: Option<&kiri_image::Platform>,
     ) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>)>> {
         self.pinned(|images| image_named_for_platform(images, name, platform))
     }
@@ -6967,7 +7719,7 @@ impl Engine {
     pub(super) fn image_pinned_with_layers_for_platform(
         &self,
         name: &str,
-        platform: Option<&(String, String, Option<String>)>,
+        platform: Option<&kiri_image::Platform>,
     ) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>, LayerPin<'_>)>> {
         self.store.with_images(|images| {
             let image = image_named_for_platform(images, name, platform)?;
@@ -7578,12 +8330,13 @@ impl Engine {
                 }
                 n
             }
-            None => loop {
-                let n = super::names::random();
-                if !st.containers.values().any(|c| c.name == n) {
-                    break n;
-                }
-            },
+            // A few draws, then the short id, as Docker does: once every
+            // generated name is taken, drawing until one is free never ends.
+            None => (0..6)
+                .map(|_| super::names::random())
+                .chain([id[..12].to_owned()])
+                .find(|n| !st.containers.values().any(|c| &c.name == n))
+                .unwrap_or_else(|| id.clone()),
         };
         if spec.process_label.is_empty() && spec.mount_label.is_empty() {
             let ipc_mode = spec.host_opts["IpcMode"].as_str().unwrap_or("");
@@ -7966,8 +8719,9 @@ impl Engine {
             if reason != Start::User && (self.is_stopped() || self.parking.load(std::sync::atomic::Ordering::SeqCst)) {
                 return Err(Error::Io(io::Error::new(io::ErrorKind::WouldBlock, STOPPED)));
             }
-            c.link
+            (c.link, c.spec.platform.clone(), c.spec.image_id.clone(), c.spec.image.clone())
         };
+        let (link, spec_platform, spec_image_id, spec_image) = link;
         drop(_starting);
         let _awake = self.hold_awake();
         // Retirement and boot own no container lock. A manual action can
@@ -7977,11 +8731,34 @@ impl Engine {
         } else {
             self.link_of(link)
         };
+        // Prepare on-demand multi-arch QEMU BEFORE acquiring the container's
+        // lifecycle lock so a first-time download never blocks stop/kill/rm.
+        #[cfg(target_os = "macos")]
+        let emu_err = if let Ok(ContainerLink::Vm(ref agent_vm)) = prepared {
+            let platform = self.resolve_container_platform(&spec_platform, &spec_image_id, &spec_image);
+            if !platform.is_empty() {
+                super::qemu::ensure_for_platform(agent_vm, &platform).err()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = (&spec_platform, &spec_image_id, &spec_image);
         let starting = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         if *starting != generation {
             // Removed meanwhile: "No such container", as on Docker.
             self.resolve(key)?;
             return Err(Error::Conflict("container start was canceled".into()));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(e) = emu_err {
+            if reason != Start::VmRecovery {
+                let (id, spec) = self.with(key, |c| (c.id.clone(), c.spec.clone()))?;
+                self.fail_start(&id, &spec, &e);
+            }
+            return Err(e);
         }
         let vm = match prepared {
             Ok(vm) => vm,
@@ -8103,6 +8880,7 @@ impl Engine {
             spec.mounts.extend(gpu_edits.mounts.iter().cloned());
             super::gpu::merge_env(&mut spec.env, &gpu_edits);
         }
+        super::builder::add_proxy(self, &id, &mut spec.env);
         if let Some(c) = self.lock().containers.get_mut(&id) {
             c.runtime_gpu = (!gpu_edits.is_empty()).then(|| gpu_edits.clone());
         }
@@ -8183,10 +8961,16 @@ impl Engine {
             let nets = self.lock_networks();
             prospective_forwarding_network(&spec, net.as_ref(), &nets)
         };
-        if let Err(e) = bridge_host_binding(prospective_net.as_ref(), &spec.ports) {
-            let e = Error::BadRequest(e);
-            self.fail_start(&id, &spec, &e);
-            return Err(e);
+        let will_publish = !spec.ports.is_empty()
+            && spec.netns_path.is_none()
+            && (prospective_net.is_some()
+                || (!cfg!(target_os = "linux") && !spec.left_all_networks && spec.network_mode == "host"));
+        if will_publish {
+            if let Err(e) = self.default_host_binding(prospective_net.as_ref(), &spec.ports) {
+                let e = Error::BadRequest(e);
+                self.fail_start(&id, &spec, &e);
+                return Err(e);
+            }
         }
         let mut dns_names: Vec<String> = Vec::new();
         let mut net6_opts: Vec<String> = Vec::new();
@@ -9205,7 +9989,8 @@ impl Engine {
         }
     }
 
-    fn open_copy_transport(&self, op: u8, id: &str, path: &str, flags: u32, layers: &[String], mounts: &[String]) -> Result<CopyTransport, Error> {
+    #[allow(clippy::too_many_arguments)]
+    fn open_copy_transport(&self, op: u8, id: &str, path: &str, flags: u32, layers: &[String], mounts: &[String], storage_bytes: u64) -> Result<CopyTransport, Error> {
         #[cfg(test)]
         if let Some(fixture) = self.copy_fixture.get() {
             return fixture(self, op, id, path, flags).map(CopyTransport::Test);
@@ -9214,7 +9999,7 @@ impl Engine {
         self.restore_layers(&vm, layers)?;
         let stream = vm.connect(kiri_proto::COPY_PORT)?;
         let mut out = Vec::new();
-        kiri_proto::encode_copy(&mut out, op, id, path, flags, layers, mounts);
+        kiri_proto::encode_copy_with_storage(&mut out, op, id, path, flags, layers, mounts, storage_bytes);
         std::io::Write::write_all(&mut std::fs::File::from(stream.fd.try_clone()?), &out)?;
         Ok(CopyTransport::Vm(stream))
     }
@@ -9246,7 +10031,7 @@ impl Engine {
         };
         let (mounts, flags) = copy_mounts_and_flags(self, &spec, op, flags)?;
         let awake = self.hold_awake();
-        let transport = self.open_copy_transport(op, &id, path, flags, &layers, &mounts)?;
+        let transport = self.open_copy_transport(op, &id, path, flags, &layers, &mounts, spec.storage_bytes)?;
         if op == kiri_proto::copy_op::IN {
             self.mark_volumes_dirty(spec.volumes.iter().chain(&spec.anon_volumes));
         }
@@ -9427,6 +10212,64 @@ impl Engine {
             Ok(kiri_proto::Msg::Error(m)) => Err(Error::BadRequest(m.to_owned())),
             other => Err(Error::Io(io::Error::other(format!("unexpected reply: {other:?}")))),
         }
+    }
+
+    /// Resolves a container's actual OCI platform, preferring the stored image
+    /// config blob (`os`/`architecture`/`variant`) so even pre-existing
+    /// single-manifest images whose stored `image.platform` was misrecorded
+    /// still get on-demand emulation on macOS.
+    #[cfg(target_os = "macos")]
+    fn resolve_container_platform(&self, spec_platform: &str, image_id: &str, image_name: &str) -> String {
+        let from_config = |digest: &str| -> Option<String> {
+            if digest.is_empty() {
+                return None;
+            }
+            let bytes = self.store.read_config(digest).ok()?;
+            let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            let os = v["os"].as_str().filter(|s| !s.is_empty())?;
+            let arch = v["architecture"].as_str().filter(|s| !s.is_empty())?;
+            let variant = v["variant"].as_str().filter(|s| !s.is_empty());
+            Some(kiri_image::format_platform_spec(os, arch, variant))
+        };
+        if let Some(p) = from_config(image_id) {
+            return p;
+        }
+        if !spec_platform.is_empty() {
+            return spec_platform.to_owned();
+        }
+        self.store
+            .with_images(|imgs| {
+                imgs.iter()
+                    .find(|i| (!image_id.is_empty() && i.config_digest == image_id) || (!image_name.is_empty() && i.name == image_name))
+                    .map(|i| from_config(&i.config_digest).unwrap_or_else(|| i.platform.clone()))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// Ensures on-demand multi-arch emulation is registered in the macOS VM
+    /// for each platform in `platforms` before executing build steps.
+    pub(crate) fn ensure_emulation_for_platforms(&self, platforms: &[String]) -> Result<(), Error> {
+        #[cfg(target_os = "macos")]
+        {
+            self.sync_vmm_if_asleep();
+            let host_arch = std::env::consts::ARCH;
+            let may_need_qemu = platforms
+                .iter()
+                .any(|p| matches!(super::qemu::need_for_platform(p, host_arch, false), super::qemu::EmulationNeed::Qemu(_)));
+            if !may_need_qemu {
+                return Ok(());
+            }
+            let _awake = self.hold_awake();
+            let vm = self.vm()?;
+            for p in platforms {
+                super::qemu::ensure_for_platform(&vm, p)?;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = platforms;
+        Ok(())
     }
 
     /// Commits staged build layers (`+digest`) with one `syncfs` barrier and/or
@@ -9977,6 +10820,23 @@ impl Engine {
         vm.net_detach(id, n, bridge, ip)
     }
 
+    fn daemon_default_ip(&self) -> Result<Option<std::net::IpAddr>, String> {
+        #[cfg(test)]
+        if let Some(over) = self.daemon_ip_fixture.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return over;
+        }
+        super::daemon_json::default_ip()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_daemon_ip_for_test(&self, ip: Result<Option<std::net::IpAddr>, String>) {
+        *self.daemon_ip_fixture.lock().unwrap_or_else(|e| e.into_inner()) = Some(ip);
+    }
+
+    fn default_host_binding(&self, net: Option<&super::network::Network>, ports: &[super::ports::Binding]) -> Result<Option<std::net::IpAddr>, String> {
+        default_host_binding_with(net, ports, || self.daemon_default_ip())
+    }
+
     fn publish_started_ports(&self, vm: Option<&Arc<VmLink>>, id: &str, ports: &[super::ports::Binding]) -> Result<(), Error> {
         if ports.is_empty() {
             return Ok(());
@@ -9991,7 +10851,7 @@ impl Engine {
         let Some(target) = target else {
             return Ok(());
         };
-        let host_binding = bridge_host_binding(target.net.as_ref(), ports).map_err(|e| {
+        let host_binding = self.default_host_binding(target.net.as_ref(), ports).map_err(|e| {
             crate::diag::warn!("ports not published; container stopped", id = &id[..12], error = &e);
             Error::BadRequest(e)
         })?;
@@ -10179,7 +11039,8 @@ impl Engine {
         let vm = self.container_link_or_test(&id, "network connect")?;
         let (attached_net, ip, ip6) = self.attach_network(vm.as_ref(), &id, n, &extra, was_left_all)?;
         let fw = if !ports.is_empty() && !attached_net.internal {
-            let started = bridge_host_binding(Some(&attached_net), &ports)
+            let started = self
+                .default_host_binding(Some(&attached_net), &ports)
                 .map_err(Error::BadRequest)
                 .and_then(|d| self.start_container_ports(vm.as_ref(), &id, &ports, ip, d).map_err(|e| Error::Conflict(e.to_string())));
             match started {
@@ -10301,7 +11162,7 @@ impl Engine {
             let (new_target, rebind_ports, rebind_default) = match (&old_fw, next_target) {
                 (Some(fw), Some(target)) => {
                     let rebind_ports = rebind_bindings(&c.spec.ports, &fw.bound);
-                    let rebind_default = bridge_host_binding(target.net.as_ref(), &rebind_ports);
+                    let rebind_default = self.default_host_binding(target.net.as_ref(), &rebind_ports);
                     (Some(target.ip), rebind_ports, rebind_default)
                 }
                 _ => (None, Vec::new(), Ok(None)),
@@ -10310,6 +11171,7 @@ impl Engine {
         };
         // Closing listeners joins their threads: never under self.lock().
         drop(work.old_fw);
+        self.clear_machine_ports(&id);
         let unplugged = match (self.awake_container_link_or_test(&id), work.n, work.ip) {
             (Some(vm), Some(n), Some(ip)) => self.detach_guest_net(vm.as_ref(), &id, n, &net.bridge, ip),
             _ => Ok(()),
@@ -10470,9 +11332,8 @@ impl Engine {
             let forwarding = if c.status == Status::Running && !ports.is_empty() {
                 let nets = self.lock_networks();
                 if let Some(target) = resolve_forwarding_target(c, &nets, cfg!(target_os = "linux")) {
-                    let new_default = bridge_host_binding(target.net.as_ref(), &ports).map_err(Error::BadRequest)?;
-                    let old_default = bridge_host_binding(target.net.as_ref(), &c.spec.ports);
-                    Some((target.ip, new_default, old_default))
+                    let new_default = self.default_host_binding(target.net.as_ref(), &ports).map_err(Error::BadRequest)?;
+                    Some((target.ip, new_default))
                 } else {
                     None
                 }
@@ -10485,7 +11346,7 @@ impl Engine {
         let old_bound = old_fw.as_mut().map(|fw| std::mem::take(&mut fw.bound)).unwrap_or_default();
         // Closing listeners joins their threads: never under the lock.
         drop(old_fw);
-        if let Some((target, new_default, old_default)) = forwarding {
+        if let Some((target, new_default)) = forwarding {
             let vm = self.container_link_or_test(&id, "set_ports")?;
             match self.start_container_ports(vm.as_ref(), &id, &ports, target, new_default) {
                 Ok(fw) => {
@@ -10500,25 +11361,20 @@ impl Engine {
                 }
                 Err(e) => {
                     crate::diag::warn!("new ports not published", id = &id[..12], error = e);
-                    let back = match old_default {
-                        Ok(default) if !old_ports.is_empty() => {
-                            let rebind_ports = rebind_bindings(&old_ports, &old_bound);
-                            match self.start_container_ports(vm.as_ref(), &id, &rebind_ports, target, default) {
-                                Ok(mut fw) => {
-                                    restore_binding_host_ports(&old_ports, &rebind_ports, &mut fw.bound);
-                                    Some(fw)
-                                }
-                                Err(e) => {
-                                    crate::diag::warn!("could not rebind old published ports", id = &id[..12], error = e);
-                                    None
-                                }
+                    let back = if !old_bound.is_empty() {
+                        let rebind_ports = rebind_bound_exact(&old_bound);
+                        match self.start_container_ports(vm.as_ref(), &id, &rebind_ports, target, None) {
+                            Ok(mut fw) => {
+                                restore_bound_identities(&old_bound, &rebind_ports, &mut fw.bound);
+                                Some(fw)
+                            }
+                            Err(e) => {
+                                crate::diag::warn!("could not rebind old published ports", id = &id[..12], error = e);
+                                None
                             }
                         }
-                        Ok(_) => None,
-                        Err(e) => {
-                            crate::diag::warn!("could not restore old published ports with invalid bridge host default", id = &id[..12], error = e);
-                            None
-                        }
+                    } else {
+                        None
                     };
                     let mut st = self.lock();
                     let stale = if let Some(c) = st.containers.get_mut(&id) {
@@ -10578,7 +11434,7 @@ impl Engine {
         // order it was made.
         let sync = self.names_sync(&key).ok_or_else(|| gone(&key))?;
         let _order = sync.lock().unwrap_or_else(|e| e.into_inner());
-        let id = {
+        let (id, left_machine_ns) = {
             let mut st = self.lock();
             let id = resolve(&st, &key)?;
             if let Some(c) = st.containers.values().find(|c| c.name == new && c.id != id) {
@@ -10589,8 +11445,25 @@ impl Engine {
                 return Err(Error::Conflict(format!("Renaming a container with the same name as its current name")));
             }
             c.name = new.to_owned();
-            id
+            // Keep a machine's `dev.kiri.machine` label consistent on rename:
+            // valid `machine-<name>` updates the label; leaving the machine
+            // namespace removes machine classification so identity never drifts.
+            let mut left_machine_ns = false;
+            if let Some(labels) = c.spec.labels.as_object_mut()
+                && labels.contains_key(crate::machine::LABEL)
+            {
+                if let Some(mname) = new.strip_prefix("machine-").filter(|n| crate::machine::valid_name(n)) {
+                    labels.insert(crate::machine::LABEL.to_owned(), serde_json::Value::String(mname.to_owned()));
+                } else {
+                    labels.remove(crate::machine::LABEL);
+                    left_machine_ns = true;
+                }
+            }
+            (id, left_machine_ns)
         };
+        if left_machine_ns {
+            self.clear_machine_ports(&id);
+        }
         self.save();
         // The guest's DNS names are registered when a container starts. A
         // rename has to replace them too, or the new name never resolves and
@@ -10931,6 +11804,8 @@ impl Engine {
         // Closing listeners joins their threads: never under the lock, and
         // before waking waiters or returning to callers that may rebind ports.
         drop(removed.as_mut().and_then(|c| c.forwards.take()));
+        self.clear_machine_ports(&id);
+        self.remove_machine_sync_lock(&id);
         self.clear_stopping_op(&id);
         self.changed.notify_all();
         let anon = self.unshared(removed.as_ref().map(|c| c.spec.anon_volumes.clone()).unwrap_or_default());
@@ -11317,6 +12192,8 @@ impl Engine {
             exec_security.2.extend(gpu.exec_group_lines());
             super::gpu::merge_env(&mut env, gpu);
         }
+        // A classic build's `buildctl` asks for the registry token itself.
+        super::builder::add_proxy(self, &container_id, &mut env);
         for e in &config.env {
             let key = e.split('=').next().unwrap_or_default();
             env.retain(|x| x.split('=').next() != Some(key));
@@ -11936,16 +12813,18 @@ fn image_is(i: &Image, name: &str, short: &str, reference: Option<&kiri_image::R
 fn image_named_for_platform(
     images: &[Image],
     name: &str,
-    platform: Option<&(String, String, Option<String>)>,
+    platform: Option<&kiri_image::Platform>,
 ) -> Option<Image> {
     match platform {
         None => image_named(images.to_vec(), name),
         Some(wanted) => {
-            let matching: Vec<Image> = images
+            let mut ranked: Vec<(u8, usize, Image)> = images
                 .iter()
-                .filter(|i| kiri_image::Platform::matches_spec(&i.platform, wanted))
-                .cloned()
+                .enumerate()
+                .filter_map(|(idx, i)| Some((wanted.match_rank(&i.platform)?, idx, i.clone())))
                 .collect();
+            ranked.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+            let matching: Vec<Image> = ranked.into_iter().map(|(_, _, i)| i).collect();
             image_named(matching, name)
         }
     }
@@ -14641,7 +15520,11 @@ pub fn boot_without_vm(root: &std::path::Path) -> Arc<Engine> {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         match Engine::boot_stopped(Store::open(root).unwrap()) {
-            Ok(engine) => return engine,
+            Ok(engine) => {
+                // Keep unit tests independent of any ~/.kiri/daemon.json on the developer host.
+                engine.set_daemon_ip_for_test(Ok(None));
+                return engine;
+            }
             Err(e)
                 if e.to_string().contains("Database already open")
                     && std::time::Instant::now() < deadline =>
@@ -16239,6 +17122,64 @@ mod records_tests {
         close_and_drop(reloaded);
         let _ = std::fs::remove_dir_all(root);
     }
+
+    /// With every generated name taken, an unnamed create still gets a name
+    /// (the short id, as Docker falls back to) instead of drawing forever with
+    /// the state lock held.
+    #[test]
+    fn an_unnamed_create_is_named_when_every_generated_name_is_taken() {
+        let root = std::env::temp_dir().join(format!("kiri-records-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let spec = || -> Spec {
+            serde_json::from_value(serde_json::json!({
+                "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["true"],
+                "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+                "restart": {"name": "no", "max_retries": 0}
+            }))
+            .unwrap()
+        };
+        let engine = boot(&root);
+        let id = engine.create(None, spec(), &image()).unwrap();
+        let name = engine.lock().containers[&id].name.clone();
+        assert!(name.contains('_') && name != id[..12], "{name}");
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Exited;
+        engine.save();
+        let seed: Vec<serde_json::Value> = engine
+            .db
+            .read_containers_snapshot()
+            .unwrap()
+            .into_iter()
+            .map(|(_, b)| serde_json::from_slice(&b).unwrap())
+            .collect();
+        close_and_drop(engine);
+        let _ = std::fs::remove_file(root.join(super::super::statedb::FILE_NAME));
+        let mut taken = std::collections::BTreeSet::new();
+        for _ in 0..200_000 {
+            taken.insert(super::super::names::random());
+        }
+        let records: Vec<serde_json::Value> = taken
+            .iter()
+            .map(|name| {
+                let mut r = seed[0].clone();
+                r["id"] = random_hex(32).into();
+                r["name"] = name.as_str().into();
+                r
+            })
+            .collect();
+        std::fs::write(root.join("containers.json"), serde_json::to_vec(&records).unwrap()).unwrap();
+        let engine = boot(&root);
+        assert_eq!(engine.lock().containers.len(), taken.len());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let e = engine.clone();
+        std::thread::spawn(move || tx.send(e.create(None, spec(), &image())));
+        let id = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("an unnamed create with every name taken did not return").unwrap();
+        let name = engine.lock().containers[&id].name.clone();
+        assert_eq!(name, id[..12]);
+        assert!(!taken.contains(&name));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[cfg(test)]
@@ -17694,6 +18635,245 @@ mod leave_first_network_tests {
         assert_eq!(super::bridge_host_binding(Some(&net), &[b("10.0.0.1")]), Ok(None), "unused, so not in the way");
         net.driver = "host".into();
         assert_eq!(super::bridge_host_binding(Some(&net), &[b("")]), Ok(None));
+    }
+
+    #[test]
+    fn daemon_json_ip_applies_as_last_fallback_before_wildcard() {
+        let tcp = |ip: &str| super::super::ports::Binding { container_port: 6379, proto: "tcp".into(), host_ip: ip.into(), host_port: 8082 };
+        let udp = |ip: &str| super::super::ports::Binding { container_port: 53, proto: "udp".into(), host_ip: ip.into(), host_port: 8053 };
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let make_net = |opt: Option<&str>| -> super::super::network::Network {
+            let options = match opt {
+                Some(v) => serde_json::json!({super::super::network::HOST_BINDING_OPT: v}),
+                None => serde_json::json!({}),
+            };
+            serde_json::from_value(serde_json::json!({
+                "id": "n1", "name": "net", "driver": "bridge", "bridge": "kiri1",
+                "subnet": [10, 9, 0, 0], "prefix": 24, "gateway": [10, 9, 0, 1], "created_ns": 0,
+                "options": options,
+            }))
+            .unwrap()
+        };
+
+        let plain = make_net(None);
+        let lo_net = make_net(Some("127.0.0.2"));
+        let any_net = make_net(Some("0.0.0.0"));
+        let empty_net = make_net(Some(""));
+
+        // 1. Daemon default applies to TCP and UDP bindings with empty host_ip when network has no override.
+        assert_eq!(super::default_host_binding_with(Some(&plain), &[tcp("")], || Ok(Some(ip("127.0.0.1")))), Ok(Some(ip("127.0.0.1"))));
+        assert_eq!(super::default_host_binding_with(Some(&plain), &[udp("")], || Ok(Some(ip("127.0.0.1")))), Ok(Some(ip("127.0.0.1"))));
+        assert_eq!(super::default_host_binding_with(Some(&empty_net), &[tcp("")], || Ok(Some(ip("127.0.0.1")))), Ok(Some(ip("127.0.0.1"))));
+        assert_eq!(super::default_host_binding_with(Some(&plain), &[tcp("")], || Ok(Some(ip("::1")))), Ok(Some(ip("::1"))));
+        assert_eq!(super::default_host_binding_with(None, &[tcp("")], || Ok(Some(ip("127.0.0.1")))), Ok(Some(ip("127.0.0.1"))));
+
+        // 2. Network host_binding_ipv4 (including explicit 0.0.0.0) overrides daemon ip.
+        assert_eq!(super::default_host_binding_with(Some(&lo_net), &[tcp("")], || Ok(Some(ip("127.0.0.1")))), Ok(Some(ip("127.0.0.2"))));
+        assert_eq!(super::default_host_binding_with(Some(&any_net), &[tcp("")], || Ok(Some(ip("127.0.0.1")))), Ok(Some(ip("0.0.0.0"))));
+        assert_eq!(super::default_host_binding_with(Some(&lo_net), &[tcp("")], || Err("bad daemon ip".into())), Ok(Some(ip("127.0.0.2"))));
+
+        // 3. Explicit binding host_ip (including 0.0.0.0) bypasses both network and daemon defaults.
+        assert_eq!(super::default_host_binding_with(Some(&plain), &[tcp("0.0.0.0")], || Ok(Some(ip("127.0.0.1")))), Ok(None));
+        assert_eq!(super::default_host_binding_with(Some(&plain), &[tcp("0.0.0.0")], || Err("bad daemon ip".into())), Ok(None));
+
+        // 4. Invalid daemon ip fails closed when a binding relies on it.
+        assert!(super::default_host_binding_with(Some(&plain), &[tcp("")], || Err("daemon.json: ip: invalid".into())).is_err());
+
+        // 5. End-to-end through Engine::publish_started_ports on the default bridge network.
+        let root = std::env::temp_dir().join(format!("kiri-daemon-ip-eng-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::boot_without_vm(&root);
+        engine.set_daemon_ip_for_test(Ok(Some(ip("127.0.0.1"))));
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<std::net::IpAddr>>::new()));
+        let seen_c = seen.clone();
+        engine
+            .guest_net_fixture
+            .set(super::GuestNetFixture {
+                attach: Box::new(|_, _, _, _| Ok(())),
+                detach: Box::new(|_, _, _, _| Ok(())),
+                publish: Box::new(move |_, ports, target_ip, default_ip| {
+                    seen_c.lock().unwrap().push(default_ip);
+                    let bound = ports.iter().map(|b| (b.clone(), "127.0.0.1".into(), b.host_port)).collect();
+                    Ok(super::super::ports::Forwards::test_dummy_for(target_ip, bound, None, || {}))
+                }),
+            })
+            .ok()
+            .unwrap();
+
+        let mut spec: super::Spec = serde_json::from_value(serde_json::json!({
+            "image": "redis:7-alpine", "image_id": "sha256:test", "entrypoint": [], "cmd": ["redis-server"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "bridge", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        spec.ports = vec![tcp(""), udp("")];
+        let image = kiri_image::Image {
+            mirror: None,
+            name: "redis:7-alpine".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let cid = engine.create(Some("r".into()), spec, &image).unwrap();
+        engine.mark_running_for_test(&cid, [172, 17, 0, 2]);
+        engine.publish_started_ports(None, &cid, &[tcp(""), udp("")]).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![Some(ip("127.0.0.1"))]);
+
+        // Bad daemon ip fails closed in publish_started_ports.
+        engine.set_daemon_ip_for_test(Err("daemon.json: ip: invalid IP address \"bad\"".into()));
+        let err = engine.publish_started_ports(None, &cid, &[tcp("")]).unwrap_err();
+        assert!(matches!(err, super::Error::BadRequest(ref m) if m.contains("daemon.json")), "{err:?}");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_ports_rollback_preserves_previously_bound_address_after_daemon_ip_change() {
+        let tcp = |ip: &str, host_port: u16| super::super::ports::Binding {
+            container_port: 6379,
+            proto: "tcp".into(),
+            host_ip: ip.into(),
+            host_port,
+        };
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let root = std::env::temp_dir().join(format!("kiri-set-ports-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::boot_without_vm(&root);
+        engine.set_daemon_ip_for_test(Ok(Some(ip("127.0.0.1"))));
+
+        let fail_port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(9999));
+        let fail_port_c = fail_port.clone();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Option<std::net::IpAddr>, u16)>::new()));
+        let recorded_c = recorded.clone();
+        engine
+            .guest_net_fixture
+            .set(super::GuestNetFixture {
+                attach: Box::new(|_, _, _, _| Ok(())),
+                detach: Box::new(|_, _, _, _| Ok(())),
+                publish: Box::new(move |_, ports, target_ip, default_ip| {
+                    if ports.iter().any(|b| b.host_port == fail_port_c.load(std::sync::atomic::Ordering::SeqCst)) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "port is already allocated"));
+                    }
+                    let mut bound = Vec::new();
+                    for b in ports {
+                        let effective_ip = if !b.host_ip.is_empty() {
+                            b.host_ip.clone()
+                        } else if let Some(d) = default_ip {
+                            d.to_string()
+                        } else {
+                            "0.0.0.0".into()
+                        };
+                        recorded_c.lock().unwrap().push((effective_ip.clone(), default_ip, b.host_port));
+                        bound.push((b.clone(), effective_ip, b.host_port));
+                    }
+                    Ok(super::super::ports::Forwards::test_dummy_for(target_ip, bound, None, || {}))
+                }),
+            })
+            .ok()
+            .unwrap();
+
+        let mut spec: super::Spec = serde_json::from_value(serde_json::json!({
+            "image": "redis:7-alpine", "image_id": "sha256:test", "entrypoint": [], "cmd": ["redis-server"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "bridge", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        spec.ports = vec![tcp("", 8082)];
+        let image = kiri_image::Image {
+            mirror: None,
+            name: "redis:7-alpine".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let cid = engine.create(Some("r".into()), spec, &image).unwrap();
+        engine.mark_running_for_test(&cid, [172, 17, 0, 2]);
+        engine.publish_started_ports(None, &cid, &[tcp("", 8082)]).unwrap();
+        assert_eq!(*recorded.lock().unwrap(), vec![("127.0.0.1".into(), Some(ip("127.0.0.1")), 8082)]);
+
+        // Now daemon.json changes to wildcard 0.0.0.0, and a conflicting set_ports fails.
+        // Rollback must restore the original 127.0.0.1 listener instead of widening it to 0.0.0.0.
+        engine.set_daemon_ip_for_test(Ok(None));
+        let err = engine.set_ports(&cid, vec![tcp("", 9999)]).unwrap_err();
+        assert!(matches!(err, super::Error::Conflict(_)), "{err:?}");
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![
+                ("127.0.0.1".into(), Some(ip("127.0.0.1")), 8082),
+                ("127.0.0.1".into(), None, 8082),
+            ]
+        );
+        let st = engine.lock();
+        let fw = st.containers[&cid].forwards.as_ref().expect("old forwards restored");
+        assert_eq!(fw.bound[0].0.host_ip, "", "spec binding identity preserved");
+        assert_eq!(fw.bound[0].1, "127.0.0.1", "restored listener stayed on 127.0.0.1");
+        drop(st);
+
+        // Even if daemon.json becomes invalid later, rollback of an explicit conflicting update still restores 127.0.0.1.
+        engine.set_daemon_ip_for_test(Err("daemon.json: ip: invalid".into()));
+        let err = engine.set_ports(&cid, vec![tcp("127.0.0.1", 9999)]).unwrap_err();
+        assert!(matches!(err, super::Error::Conflict(_)), "{err:?}");
+        let st = engine.lock();
+        let fw = st.containers[&cid].forwards.as_ref().expect("old forwards restored even when daemon.json is invalid");
+        assert_eq!(fw.bound[0].1, "127.0.0.1");
+        drop(st);
+
+        // Edge cases for exact recorded-listener rollback:
+        // (a) Sole 0.0.0.0 listener stays explicit 0.0.0.0 (never widens to dual-stack ::).
+        let v4_only_orig = tcp("", 8080);
+        let v4_only_prev = vec![(v4_only_orig.clone(), "0.0.0.0".into(), 8080)];
+        let v4_only_eff = super::rebind_bound_exact(&v4_only_prev);
+        assert_eq!(v4_only_eff, vec![tcp("0.0.0.0", 8080)]);
+
+        // (b) Dual-stack 0.0.0.0 + :: listeners restore both addresses explicitly.
+        let dual_prev = vec![
+            (v4_only_orig.clone(), "0.0.0.0".into(), 8080),
+            (v4_only_orig.clone(), "::".into(), 8080),
+        ];
+        let dual_eff = super::rebind_bound_exact(&dual_prev);
+        assert_eq!(dual_eff, vec![tcp("0.0.0.0", 8080), tcp("::", 8080)]);
+
+        // (c) Duplicate ephemeral bindings keep both distinct allocated ports without colliding.
+        let eph = tcp("", 0);
+        let dup_prev = vec![
+            (eph.clone(), "127.0.0.1".into(), 62737),
+            (eph.clone(), "127.0.0.1".into(), 62738),
+        ];
+        let dup_eff = super::rebind_bound_exact(&dup_prev);
+        assert_eq!(dup_eff, vec![tcp("127.0.0.1", 62737), tcp("127.0.0.1", 62738)]);
+        let mut dup_rebound = vec![
+            (dup_eff[0].clone(), "127.0.0.1".into(), 62737),
+            (dup_eff[1].clone(), "127.0.0.1".into(), 62738),
+        ];
+        super::restore_bound_identities(&dup_prev, &dup_eff, &mut dup_rebound);
+        assert_eq!(dup_rebound, dup_prev);
+
+        // (d) Empty previous forwards never newly publish ports on rollback.
+        {
+            let mut st = engine.lock();
+            st.containers.get_mut(&cid).unwrap().forwards = None;
+        }
+        engine.set_daemon_ip_for_test(Ok(Some(ip("127.0.0.1"))));
+        let err = engine.set_ports(&cid, vec![tcp("127.0.0.1", 9999)]).unwrap_err();
+        assert!(matches!(err, super::Error::Conflict(_)), "{err:?}");
+        assert!(engine.lock().containers[&cid].forwards.is_none(), "no prior listeners means rollback keeps forwards empty");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -19244,6 +20424,7 @@ mod volume_remove_tests {
         let spec = Spec {
             image: "registry.example.com/team/service:1.2.3".into(),
             image_id: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            platform: String::new(),
             entrypoint: vec!["/usr/local/bin/entrypoint".into(), "--strict".into()],
             cmd: vec!["serve".into(), "--port=8080".into()],
             env: vec!["RUST_LOG=info".into(), "APP_ENV=production".into()],
@@ -19363,6 +20544,7 @@ mod volume_remove_tests {
             wsl_distro: Some("Ubuntu".into()),
             process_label: "system_u:system_r:container_t:s0:c1,c2".into(),
             mount_label: "system_u:object_r:container_file_t:s0:c1,c2".into(),
+            storage_bytes: 0,
             volume_layers: Vec::new(),
             owner: None,
             pod: None,
@@ -19990,6 +21172,85 @@ mod exit_forwards_tests {
             assert_eq!(super::machine_devsync_opt("machine-pmos", &mismatch).as_deref(), Some("devsync\tloop"));
             assert_eq!(super::machine_devsync_opt("/machine-pmos", &mismatch).as_deref(), Some("devsync\tloop"));
         }
+        // Renaming a machine container updates its `dev.kiri.machine` label too.
+        let mut mspec = engine.lock().containers.get(&app_id).unwrap().spec.clone();
+        mspec.labels = serde_json::json!({ crate::machine::LABEL: "oldbox" });
+        mspec.privileged = true;
+        let mimg = kiri_image::Image {
+            mirror: None,
+            name: "alpine:1".into(),
+            digest: "sha256:0123".into(),
+            index_digest: None,
+            config_digest: "sha256:0123".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let mid = engine.create(Some("machine-oldbox".into()), mspec, &mimg).unwrap();
+        engine.rename(&mid, "machine-newbox").unwrap();
+        {
+            let st = engine.lock();
+            let c = st.containers.get(&mid).unwrap();
+            assert_eq!(c.name, "machine-newbox");
+            assert_eq!(c.spec.labels[crate::machine::LABEL], "newbox");
+            assert_eq!(super::machine_devsync_opt(&c.name, &c.spec).as_deref(), Some("devsync\tloop"));
+        }
+        // Machine autoports default to enabled and toggle cleanly on the container label.
+        let p0 = engine.machine_ports_snapshot(&mid).unwrap();
+        assert_eq!(p0["auto"], true);
+        let p1 = engine.set_machine_autoports(&mid, false).unwrap();
+        assert_eq!(p1["auto"], false);
+        assert_eq!(engine.lock().containers.get(&mid).unwrap().spec.labels[crate::machine::LABEL_AUTOPORTS], "off");
+        let p2 = engine.set_machine_autoports(&mid, true).unwrap();
+        assert_eq!(p2["auto"], true);
+        assert_eq!(engine.lock().containers.get(&mid).unwrap().spec.labels[crate::machine::LABEL_AUTOPORTS], "on");
+        // Live machine settings update sets AND clears CPU and memory limits properly.
+        engine.update_machine_settings(&mid, Some(Some(2.5)), Some(Some(2048)), None, Some(false), None).unwrap();
+        {
+            let st = engine.lock();
+            let c = st.containers.get(&mid).unwrap();
+            assert_eq!(c.spec.limits.nano_cpus, 2_500_000_000);
+            assert_eq!(c.spec.limits.memory_max, 2048 * 1024 * 1024);
+            assert_eq!(c.spec.restart.name, "no");
+        }
+        engine.update_machine_settings(&mid, Some(None), Some(None), None, Some(true), None).unwrap();
+        {
+            let st = engine.lock();
+            let c = st.containers.get(&mid).unwrap();
+            assert_eq!(c.spec.limits.nano_cpus, 0);
+            assert_eq!(c.spec.limits.cpu_quota, 0);
+            assert_eq!(c.spec.limits.memory_max, 0);
+            assert_eq!(c.spec.limits.memory_swap, 0);
+            assert_eq!(c.spec.restart.name, "unless-stopped");
+        }
+        // Adding storage to a shared-storage machine is refused cleanly.
+        let err = engine.update_machine_settings(&mid, None, None, Some(20480), None, None).unwrap_err();
+        assert!(matches!(&err, Error::BadRequest(m) if m.contains("recreating")), "{err:?}");
+        // A storage-limited machine emits `storage\t<bytes>` in start_opts, refuses shrink, and grows pre-start.
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&mid).unwrap();
+            c.spec.storage_bytes = 10u64 << 30;
+            assert!(c.spec.start_opts(false).unwrap().contains(&format!("storage\t{}", 10u64 << 30)));
+        }
+        let err = engine.update_machine_settings(&mid, None, None, Some(5 * 1024), None, None).unwrap_err();
+        assert!(matches!(&err, Error::BadRequest(m) if m.contains("increased")), "{err:?}");
+        engine.update_machine_settings(&mid, None, None, Some(20 * 1024), None, None).unwrap();
+        {
+            let st = engine.lock();
+            let c = st.containers.get(&mid).unwrap();
+            assert_eq!(c.spec.storage_bytes, 20u64 << 30);
+            assert_eq!(c.spec.labels[crate::machine::LABEL_STORAGE], "20480");
+        }
+        // Renaming outside `machine-<valid>` removes machine classification rather than leaving stale labels.
+        engine.rename(&mid, "ordinary-name").unwrap();
+        assert!(engine.lock().containers.get(&mid).unwrap().spec.labels.get(crate::machine::LABEL).is_none());
+        // Non-machine container is refused by machine port endpoints.
+        assert!(engine.machine_ports_snapshot(&app_id).is_err());
+        assert!(engine.sync_machine_ports(&app_id).is_err());
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }

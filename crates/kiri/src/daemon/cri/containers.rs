@@ -683,16 +683,17 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
             && !p.contains(['\t', '\n', '\r', '\0'])
             && !std::path::Path::new(p).components().any(|c| matches!(c, std::path::Component::ParentDir))
     };
+    let extra_kubelet = crate::node::kubelet_root();
     for d in &c.devices {
         let container_path = if d.container_path.is_empty() { d.host_path.as_str() } else { d.container_path.as_str() };
         if !clean_under(container_path, "/dev/") {
             return Err(invalid(format!("device container path {container_path:?}: must be a clean path under /dev")));
         }
-        let valid_host = clean_under(&d.host_path, "/dev/") || clean_under(&d.host_path, "/var/lib/kubelet/");
-        if !valid_host {
+        if !crate::node::allowed_device_host_path(&d.host_path, extra_kubelet) {
             return Err(invalid(format!(
-                "device {:?}: host path must be a clean path under /dev or /var/lib/kubelet",
-                d.host_path
+                "device {:?}: host path must be a clean path under /dev or a kubelet root (set kubelet_root in {} for a custom --root-dir)",
+                d.host_path,
+                crate::node::CRI_TOML,
             )));
         }
         let perms = check_device_permissions(&d.permissions)?;
@@ -1633,6 +1634,7 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
     let cg_parent = super::pods::effective_cgroup_parent(&pod.cgroup_parent)?;
     let cg_parent_saved = cg_parent.clone();
     let id = c.id.clone();
+    let cri_image_id = c.image_id.clone();
     #[cfg(target_os = "linux")]
     let (link_id, keeper_pod_id) = if crate::node::node_mode() {
         let lid = ctx
@@ -1655,6 +1657,9 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
         stdin: c.stdin,
         adjust: Box::new(move |spec: &mut engine::Spec| {
             apply_start_spec(spec, &oci, &user, &pod_id, ipc_join, pid_join, stop_signal);
+            if spec.image_id.is_empty() && !cri_image_id.is_empty() {
+                spec.image_id = cri_image_id;
+            }
             spec.pod_id = keeper_pod_id;
             if !spec.host_opts.is_object() {
                 spec.host_opts = json!({});
@@ -2908,7 +2913,8 @@ mod tests {
             (1000, 2000, vec![2000])
         );
 
-        // Renamed devices and CSI raw block volumes under /var/lib/kubelet/.
+        // Renamed devices and CSI raw block volumes under standard Linux kubelet roots
+        // (kubeadm/EKS, k0s, k3s, RKE2, MicroK8s).
         let mut cfg_dev = base_cfg();
         cfg_dev.devices = vec![
             pb::Device {
@@ -2921,22 +2927,66 @@ mod tests {
                 container_path: "/dev/xvda".into(),
                 permissions: "rw".into(),
             },
+            pb::Device {
+                host_path: "/var/lib/k0s/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-2/pod-2".into(),
+                container_path: "/dev/xvdb".into(),
+                permissions: "rw".into(),
+            },
+            pb::Device {
+                host_path: "/var/lib/rancher/k3s/agent/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-3/pod-3".into(),
+                container_path: "/dev/xvdc".into(),
+                permissions: "rw".into(),
+            },
+            pb::Device {
+                host_path: "/var/lib/rancher/rke2/agent/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-4/pod-4".into(),
+                container_path: "/dev/xvdd".into(),
+                permissions: "rw".into(),
+            },
+            pb::Device {
+                host_path: "/var/snap/microk8s/common/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-5/pod-5".into(),
+                container_path: "/dev/xvde".into(),
+                permissions: "rw".into(),
+            },
         ];
         let made_dev = make("c_dev", &pod, &cfg_dev, &image, &no_lh).unwrap();
-        assert_eq!(made_dev.rec.device_specs.len(), 2);
+        assert_eq!(made_dev.rec.device_specs.len(), 6);
         assert_eq!(made_dev.rec.device_specs[0], ("/dev/null".into(), "/dev/my-null".into(), "r".into()));
         assert_eq!(
             made_dev.rec.device_specs[1],
             ("/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-1/pod-1".into(), "/dev/xvda".into(), "rw".into())
         );
-        // Arbitrary host paths outside /dev and /var/lib/kubelet are still rejected.
-        let mut cfg_dev_bad = base_cfg();
-        cfg_dev_bad.devices = vec![pb::Device {
-            host_path: "/etc/shadow".into(),
-            container_path: "/dev/x".into(),
-            permissions: "r".into(),
-        }];
-        assert!(make("c_dev_bad", &pod, &cfg_dev_bad, &image, &no_lh).is_err());
+        assert_eq!(
+            made_dev.rec.device_specs[2],
+            ("/var/lib/k0s/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-2/pod-2".into(), "/dev/xvdb".into(), "rw".into())
+        );
+        assert_eq!(
+            made_dev.rec.device_specs[3],
+            ("/var/lib/rancher/k3s/agent/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-3/pod-3".into(), "/dev/xvdc".into(), "rw".into())
+        );
+        assert_eq!(
+            made_dev.rec.device_specs[4],
+            ("/var/lib/rancher/rke2/agent/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-4/pod-4".into(), "/dev/xvdd".into(), "rw".into())
+        );
+        assert_eq!(
+            made_dev.rec.device_specs[5],
+            ("/var/snap/microk8s/common/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-5/pod-5".into(), "/dev/xvde".into(), "rw".into())
+        );
+        // Arbitrary host paths and traversal under kubelet roots are still rejected.
+        for bad_hp in [
+            "/etc/shadow",
+            "/var/lib/k0s/kubelet/",
+            "/var/lib/k0s/kubelet/../dev/sda",
+            "/var/lib/rancher/k3s/agent/kubelet/../dev/sda",
+            "/var/lib/rancher/rke2/agent/kubelet/",
+        ] {
+            let mut cfg_dev_bad = base_cfg();
+            cfg_dev_bad.devices = vec![pb::Device {
+                host_path: bad_hp.into(),
+                container_path: "/dev/x".into(),
+                permissions: "r".into(),
+            }];
+            assert!(make("c_dev_bad", &pod, &cfg_dev_bad, &image, &no_lh).is_err(), "{bad_hp} must be rejected");
+        }
 
         // cpuset_cpus, cpuset_mems, and hugepage_limits flow through unified resources.
         let mut cfg_hp = base_cfg();

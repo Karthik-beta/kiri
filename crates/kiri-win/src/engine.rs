@@ -37,6 +37,14 @@ mod usage;
 // Signing in to registries, the Mac's own file: it needs only crate::client.
 #[path = "../../kiri/src/ui/logins.rs"]
 mod logins;
+// Machines in the window, shared with macOS and Linux.
+#[path = "../../kiri/src/ui/machines.rs"]
+mod machines;
+
+#[cfg(windows)]
+pub fn run_machine_ssh_proxy(host: &str, pipe: &str) -> std::io::Result<()> {
+    machines::run_windows_ssh_proxy(host, pipe)
+}
 // Signing in through the registry's own page (Pull from's Sign in), also the Mac's file.
 #[path = "../../kiri/src/ui/weblogin.rs"]
 mod weblogin;
@@ -152,6 +160,7 @@ pub fn emit_coalesced(key: &'static str, json: String) {
 /// Linux's window closes. The page asks for what it needs again when it loads.
 pub fn page_gone() {
     crate::term::handle("closeall", "", &Value::Null, emit);
+    detail::cterm_close_all();
     crate::detail::stop_logs();
     crate::detail::stop_stats();
     crate::k8s::stop_logs();
@@ -366,6 +375,10 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
                     // Refused to start (a port taken): the container's page says why.
                     if let (Err(e), "start") = (&result, action.as_str()) {
                         emit(json!({"type": "startfailed", "id": id, "error": e.to_string()}).to_string());
+                    } else if let (Err(e), "remove") = (&result, action.as_str()) {
+                        emit(json!({"type": "removefailed", "id": id, "error": e.to_string()}).to_string());
+                    } else if result.is_ok() && matches!(action.as_str(), "start" | "restart" | "remove" | "rename") {
+                        machines::sync_ssh_config_if_enabled();
                     }
                     act(result);
                 });
@@ -912,6 +925,7 @@ fn ensure_builder() {
     let run = |args: &[&str]| {
         let mut cmd = crate::win::tool(&docker);
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+        crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
         cmd.args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
     };
     if !run(&["context", "inspect", "kiri"]) || !run(&["buildx", "version"]) {
@@ -1498,6 +1512,7 @@ fn compose_cli() -> io::Result<std::process::Command> {
     let mut cmd = crate::win::tool(&crate::detail::docker_cli());
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     cmd.args(["--context", crate::flavor::CONTEXT.get()]).env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     Ok(cmd)
 }
 
@@ -1786,7 +1801,8 @@ fn valid_layout_pref(name: &str, value: &Value) -> bool {
     match name {
         "listLayout" => matches!(value.as_str(), Some("table" | "split")),
         "listLayoutSeen" => value.is_boolean(),
-        "drawerWidth" | "splitLeftWidth" => {
+        "sideK8s" | "sideMachines" | "sideUsb" => value.is_null() || value.is_boolean(),
+        "drawerWidth" | "splitLeftWidth" | "fontSize" | "monoSize" | "logSize" => {
             value.is_null() || value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
         }
         _ => true,
@@ -1805,7 +1821,7 @@ fn set_pref(name: &str, value: Value) {
         emit(json!({"type": "prefs", "prefs": prefs()}).to_string());
         return;
     }
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "monoSize" | "logSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "sideK8s" | "sideMachines" | "sideUsb" | "starAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
         return;
     }
     if !valid_layout_pref(name, &value) {
@@ -2291,6 +2307,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         // Share: public links for a port or container, and the Share account.
         "shares" => sharing::list(),
         "share" => sharing::open_cmd(c.name, &c.value),
+        "machineshare" => sharing::open_machine_cmd(c.name, &c.value),
         // A Kubernetes service or pod: value {ip, port, label, name?, auth?}.
         "k8sshare" => sharing::open_k8s_cmd(c.name, &c.value),
         "sharelock" => {
@@ -2381,7 +2398,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "lastlogs" => detail::last_logs(c.id),
         "stats" => detail::stats(c.id),
         "statsstop" => detail::stop_stats(),
-        "exec" => detail::exec(c.id, c.path),
+        "cterm" => detail::cterm_handle(&c.name, &c.id, &c.value),
         "files" => detail::files(c.name, c.path),
         "preview" => detail::preview(c.name, c.path),
         "download" => detail::download(c.name, c.path),
@@ -2589,6 +2606,36 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
                 emit(v.to_string());
             });
         }
+        _ if machines::is_machine_cmd(&c.cmd) => machines::handle(&c.cmd, &c.value, emit, || send(Cmd::Refresh)),
+        "machinepickfolder" => crate::app::pick_folder("Choose a folder", |path| machines::picked_folder(path, emit)),
+        "machinepickfile" => crate::app::pick_file(
+            "Choose an image file",
+            &[("Image archives".to_owned(), "*.tar;*.tar.gz;*.tgz;*.tar.zst".to_owned())],
+            |path| machines::picked_file(path, emit),
+        ),
+        "machinepickscript" => crate::app::pick_file(
+            "Choose a setup script",
+            &[("Shell scripts".to_owned(), "*.sh".to_owned()), ("All files".to_owned(), "*.*".to_owned())],
+            |path| machines::picked_script(path, emit),
+        ),
+        "machinepickconfig" => crate::app::pick_file(
+            "Import machine config",
+            &[("YAML config".to_owned(), "*.yaml;*.yml".to_owned()), ("All files".to_owned(), "*.*".to_owned())],
+            |path| machines::picked_config(path, emit),
+        ),
+        "machinepicksave" => {
+            let def = machines::sanitize_export_filename(c.value["defaultName"].as_str().unwrap_or("machine.tar.gz"));
+            crate::app::pick_save_file(
+                "Export machine archive",
+                &def,
+                &[
+                    ("Gzip archive (*.tar.gz)".to_owned(), "*.tar.gz;*.tgz".to_owned()),
+                    ("Tar archive (*.tar)".to_owned(), "*.tar".to_owned()),
+                ],
+                |path| machines::picked_save(path, emit),
+            );
+        }
+        "machineterminal" => detail::machine_terminal(&c.name, &env().pipe),
         "storagepick" => {
             crate::app::pick_folder(&tr("Choose a storage folder"), |path| {
                 if let Some(p) = path {

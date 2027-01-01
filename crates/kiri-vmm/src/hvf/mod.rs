@@ -1,30 +1,71 @@
-//! Kiri's native ARM64 `Hypervisor.framework` VMM backend.
+//! Kiri's native VMM device modules (`virtio`, `blk`, `net`, `rng`, `vsock`,
+//! `fdt`, `mem`) and ARM64 `Hypervisor.framework` backend.
 //!
-//! Phase 1 provides hardware GICv3 (macOS 15+ via `dlsym`), guest RAM with
-//! live `UnmapFree` (`hv_vm_unmap` + per-page `madvise(MADV_FREE)` +
-//! `hv_vm_map`) host reclaim, pure-Rust FDT generation, PSCI 1.0 SMP boot,
-//! `virtio-console`, `virtio-rng`, `virtio-blk` (with APFS `F_PUNCHHOLE`),
-//! `virtio-vsock`, and `virtio-balloon` (`VIRTIO_BALLOON_F_REPORTING`).
+//! The pure-Rust virtio device submodules are shared with the Linux KVM
+//! backend (`crate::kvm`); the macOS `Hypervisor.framework` VM runner lives
+//! in `#[cfg(all(target_os = "macos", target_arch = "aarch64"))]`.
 
 #![allow(missing_debug_implementations)]
 
 pub mod blk;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod direct_fs;
 pub mod fdt;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod ffi;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod fs;
 pub mod mem;
 pub mod net;
 pub mod rng;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod vcpu;
 pub mod virtio;
 pub mod vsock;
+
+pub use mem::RAM_BASE;
+
+/// What the daemon logs for a stop. `None` for one Kiri asked for itself, as
+/// Virtualization.framework reports none then either.
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+pub(crate) fn why_stopped(err: Option<&str>, closing: bool) -> Option<String> {
+    match err {
+        Some(e) => Some(format!("VM stopped with error: {e}")),
+        None if closing => None,
+        None => Some("guest powered off".to_owned()),
+    }
+}
+
+/// Runs once, when the VM stops, whoever stopped it.
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+pub(crate) fn on_stop(
+    reason: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    closing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    vsock: std::sync::Arc<vsock::VsockHost>,
+    events: std::sync::mpsc::Sender<crate::Event>,
+    stop_cv: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+) -> Box<dyn FnOnce(Option<String>) + Send> {
+    Box::new(move |err| {
+        *reason.lock().unwrap_or_else(|e| e.into_inner()) =
+            why_stopped(err.as_deref(), closing.load(std::sync::atomic::Ordering::Acquire));
+        vsock.set_guest_stopped();
+        let _ = events.send(crate::Event::Stopped(err));
+        let (lock, cv) = &*stop_cv;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+    })
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod hvf_vm {
+use super::{blk, fdt, ffi, fs, mem, net, on_stop, rng, vcpu, virtio, vsock};
 
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -39,7 +80,7 @@ use fs::VirtioFs;
 use mem::{AllocKind, DEFAULT_RECLAIM_MODE, GuestMemory, RAM_BASE, ReclaimMode};
 use net::{NetHost, VirtioLink, VirtioNet, parse_mac, spawn_net_worker};
 use rng::VirtioRng;
-use vcpu::{CpuStart, CpuWakeSlot, MmioRange, MmioTarget, StartRendezvous, StopCallback, VmShared, run_vcpu};
+use vcpu::{CpuStart, CpuWakeSlot, MmioRange, MmioTarget, StartRendezvous, VmShared, run_vcpu};
 use virtio::{AsyncVirtioMmio, ExitTracker, PooledVirtioMmio, VirtioBalloon, VirtioConsole, VirtioMmio};
 use vsock::{ListenerCallback, VirtioVsock, VsockHost, spawn_vsock_worker};
 
@@ -221,34 +262,6 @@ pub fn enabled_by_env() -> bool {
 /// Why containers get no `/dev/kvm` with this backend, whatever the Mac.
 pub const NO_NESTED_VIRTUALIZATION: &str = "not available with the Hypervisor.framework backend";
 
-/// What the daemon logs for a stop. `None` for one Kiri asked for itself, as
-/// Virtualization.framework reports none then either.
-fn why_stopped(err: Option<&str>, closing: bool) -> Option<String> {
-    match err {
-        Some(e) => Some(format!("VM stopped with error: {e}")),
-        None if closing => None,
-        None => Some("guest powered off".to_owned()),
-    }
-}
-
-/// Runs once, when the VM stops, whoever stopped it.
-fn on_stop(
-    reason: Arc<Mutex<Option<String>>>,
-    closing: Arc<AtomicBool>,
-    vsock: Arc<VsockHost>,
-    events: Sender<crate::Event>,
-) -> StopCallback {
-    Box::new(move |err| {
-        // Before the close and the event, so whoever they wake finds the reason.
-        *reason.lock().unwrap_or_else(|e| e.into_inner()) =
-            why_stopped(err.as_deref(), closing.load(Ordering::Acquire));
-        // The daemon takes the VM for lost when the agent's connection closes,
-        // which Virtualization.framework does by itself.
-        vsock.set_guest_stopped();
-        let _ = events.send(crate::Event::Stopped(err));
-    })
-}
-
 struct GicLayout {
     gic: &'static ffi::GicApi,
     gicd_base: u64,
@@ -317,20 +330,43 @@ fn setup_hardware_gic() -> io::Result<GicLayout> {
     })
 }
 
+fn checked_align_up(v: u64, align: u64) -> Option<u64> {
+    if align <= 1 {
+        return Some(v);
+    }
+    v.checked_add(align - 1).map(|sum| sum & !(align - 1))
+}
+
 fn load_kernel_and_initrd(mem: &GuestMemory, kernel_path: &PathBuf, initrd_path: &PathBuf) -> io::Result<(u64, u64, u64)> {
-    let kernel_bytes = std::fs::read(kernel_path)?;
-    if kernel_bytes.len() < 64 {
+    use std::io::Read;
+    let mut kf = std::fs::File::open(kernel_path)?;
+    let klen = usize::try_from(kf.metadata()?.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "kernel Image exceeds addressable size"))?;
+    if klen < 64 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "kernel Image too small"));
     }
-    let text_offset = u64::from_le_bytes(kernel_bytes[8..16].try_into().unwrap());
-    let image_size = u64::from_le_bytes(kernel_bytes[16..24].try_into().unwrap()).max(kernel_bytes.len() as u64);
-    let kernel_gpa = RAM_BASE + if text_offset == 0 { 0x8_0000 } else { text_offset };
-    mem.write_bytes(kernel_gpa, &kernel_bytes)?;
+    let mut hdr = [0u8; 64];
+    kf.read_exact(&mut hdr)?;
+    let text_offset = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    let image_size = u64::from_le_bytes(hdr[16..24].try_into().unwrap()).max(klen as u64);
+    let kernel_gpa = RAM_BASE
+        .checked_add(if text_offset == 0 { 0x8_0000 } else { text_offset })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "kernel text_offset overflow"))?;
+    mem.read_from_file(kernel_gpa, &kf, 0, klen)?;
 
-    let initrd_bytes = std::fs::read(initrd_path)?;
-    let initrd_start = align_up(kernel_gpa + image_size + (2 << 20), 2 << 20);
-    let initrd_end = initrd_start + initrd_bytes.len() as u64;
-    mem.write_bytes(initrd_start, &initrd_bytes)?;
+    let irf = std::fs::File::open(initrd_path)?;
+    let initrd_len = usize::try_from(irf.metadata()?.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "initrd exceeds addressable size"))?;
+    let initrd_min = kernel_gpa
+        .checked_add(image_size)
+        .and_then(|v| v.checked_add(2 << 20))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "initrd placement overflow"))?;
+    let initrd_start = checked_align_up(initrd_min, 2 << 20)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "initrd alignment overflow"))?;
+    let initrd_end = initrd_start
+        .checked_add(initrd_len as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "initrd address overflow"))?;
+    mem.read_from_file(initrd_start, &irf, 0, initrd_len)?;
     Ok((kernel_gpa, initrd_start, initrd_end))
 }
 
@@ -353,6 +389,7 @@ pub struct HvfVm {
     memory_target: AtomicU64,
     closing: Arc<AtomicBool>,
     stop_reason: Arc<Mutex<Option<String>>>,
+    stop_cv: Arc<(Mutex<bool>, Condvar)>,
     destroyed: bool,
 }
 
@@ -454,7 +491,7 @@ impl HvfVm {
 
             let blk = match &cfg.disk {
                 Some(path) => {
-                    let dev = VirtioBlk::open(path)?;
+                    let dev = VirtioBlk::open_with_mode(path, cfg.disk_read_only)?;
                     let blk_base = layout.virtio_base + VIRTIO_MMIO_STRIDE * 2;
                     slots.push(VirtioSlot { base: blk_base, size: VIRTIO_MMIO_STRIDE, spi: blk_intid - 32 });
                     mmio_ranges.push(MmioRange { base: blk_base, size: VIRTIO_MMIO_STRIDE, target: MmioTarget::Blk });
@@ -637,6 +674,9 @@ impl HvfVm {
                 wake_slots.push(CpuWakeSlot::new(None));
             }
 
+            let vsock_irq = vsock_mmio.lock().unwrap_or_else(|e| e.into_inner()).irq_handle();
+            let net_irq = net_mmio.as_ref().map(|n| n.lock().unwrap_or_else(|e| e.into_inner()).irq_handle());
+            let stop_cv = Arc::new((Mutex::new(false), Condvar::new()));
             let shared = Arc::new(VmShared {
                 stop: AtomicBool::new(false),
                 mem: Arc::clone(&mem),
@@ -649,13 +689,16 @@ impl HvfVm {
                 rng: Some(Mutex::new(rng)),
                 blk,
                 vsock: Some(vsock_mmio),
+                vsock_irq: Some(vsock_irq),
                 net: net_mmio,
+                net_irq,
                 fs,
                 on_stop: Mutex::new(Some(on_stop(
                     Arc::clone(&stop_reason),
                     Arc::clone(&closing),
                     Arc::clone(&vsock_host),
                     events_tx,
+                    Arc::clone(&stop_cv),
                 ))),
             });
 
@@ -706,6 +749,7 @@ impl HvfVm {
                 memory_target: AtomicU64::new(ram_bytes),
                 closing,
                 stop_reason,
+                stop_cv,
                 destroyed: false,
             })
         })();
@@ -748,13 +792,39 @@ impl HvfVm {
         }
     }
 
+    fn wait_graceful(&self, graceful: Duration) {
+        if graceful.is_zero() {
+            return;
+        }
+        let grace_deadline = Instant::now() + graceful;
+        let (lock, cv) = &*self.stop_cv;
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*stopped && self.is_running() {
+            let left = grace_deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (guard, res) = cv.wait_timeout(stopped, left).unwrap_or_else(|e| e.into_inner());
+            stopped = guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
     pub fn retire(&mut self, graceful: Duration, forced: Duration) -> io::Result<()> {
         self.closing.store(true, Ordering::Release);
-        let grace_deadline = Instant::now() + graceful;
-        while self.is_running() && Instant::now() < grace_deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        self.teardown_with_timeout(forced)
+        self.wait_graceful(graceful);
+        self.teardown_with_timeout(forced, true)
+    }
+
+    /// Stops the VM and joins all vCPU and host I/O worker threads (closing
+    /// all VirtioFS/VirtioBlk descriptors) while leaving guest RAM and the
+    /// HVF VM slot for the OS to reclaim on imminent process exit.
+    pub fn quiesce_for_exit(&mut self, graceful: Duration, forced: Duration) -> io::Result<()> {
+        self.closing.store(true, Ordering::Release);
+        self.wait_graceful(graceful);
+        self.teardown_with_timeout(forced, false)
     }
 
     pub fn set_memory_target(&self, bytes: u64) -> Option<u64> {
@@ -820,14 +890,16 @@ impl HvfVm {
         }
     }
 
-    fn teardown_with_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+    fn teardown_with_timeout(&mut self, timeout: Duration, release_vm_resources: bool) -> io::Result<()> {
         if self.destroyed {
             if let Some(done) = &self.reap_done {
                 return Self::wait_reap_done(done, timeout);
             }
             return Ok(());
         }
-        self.destroyed = true;
+        if release_vm_resources {
+            self.destroyed = true;
+        }
         self.force_stop();
 
         // Drain open VirtioFS file descriptors off the retiring thread and close
@@ -875,8 +947,6 @@ impl HvfVm {
             .unwrap_or_default();
         let net_host = self.net_host.take();
         let shared = self.shared.take();
-        let mem = self.mem.take();
-        let slot_guard = self.slot_guard.take();
 
         if all_exited && !fs_close_spawn_failed {
             for h in vcpu_threads {
@@ -897,9 +967,15 @@ impl HvfVm {
             if let Some(h) = fs_close_thread {
                 let _ = h.join();
             }
-            // Drop all `Arc<GuestMemory>` and host owners before `hv_vm_destroy()`.
+            // Drop all host I/O owners first; only unmap `GuestMemory` and
+            // call `hv_vm_destroy()` when releasing full VM resources.
             drop(net_host);
             drop(shared);
+            if !release_vm_resources {
+                return Ok(());
+            }
+            let mem = self.mem.take();
+            let slot_guard = self.slot_guard.take();
             drop(mem);
             let destroy_res = finish_destroy_and_release_slot(slot_guard);
             if let Err(ref e) = destroy_res {
@@ -915,6 +991,9 @@ impl HvfVm {
         // `GuestMemory`, and `slot_guard` into a background reaper so guest RAM
         // stays mapped and valid while the stuck worker finishes, and return
         // `TimedOut` immediately instead of hanging `sleep_if_idle`/`vm()`.
+        self.destroyed = true;
+        let mem = self.mem.take();
+        let slot_guard = self.slot_guard.take();
         let done = Arc::new((Mutex::new(None), Condvar::new()));
         self.reap_done = Some(Arc::clone(&done));
         if let Some(ref g) = slot_guard {
@@ -979,7 +1058,7 @@ impl HvfVm {
 impl Drop for HvfVm {
     fn drop(&mut self) {
         if !self.destroyed {
-            let _ = self.teardown_with_timeout(Duration::from_secs(5));
+            let _ = self.teardown_with_timeout(Duration::from_secs(5), true);
         }
     }
 }
@@ -1107,7 +1186,9 @@ impl Phase0Vm {
                 rng: None,
                 blk: None,
                 vsock: None,
+                vsock_irq: None,
                 net: None,
+                net_irq: None,
                 fs: None,
                 on_stop: Mutex::new(None),
             });
@@ -1185,6 +1266,7 @@ impl Phase0Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::why_stopped;
 
     /// As Virtualization.framework's delegate says it (#1444), and nothing
     /// for a stop Kiri asked for.
@@ -1209,6 +1291,7 @@ mod tests {
             console: None,
             agent_port: 1,
             disk: None,
+            disk_read_only: false,
             share: None,
             rosetta_tag: None,
             nat_mac: None,
@@ -1272,3 +1355,7 @@ mod tests {
         assert!(err2.to_string().contains("hv_vm_destroy failed"), "{err2}");
     }
 }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use hvf_vm::*;

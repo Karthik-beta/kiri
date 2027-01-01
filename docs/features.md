@@ -2,8 +2,8 @@
 
 Reference for the features, settings and known issues of Kiri on `main`.
 
-The latest release is 0.3.4. Items marked **(unreleased)** are merged on `main`
-but are not part of 0.3.4.
+The latest release is 0.4.0. Items marked **(unreleased)** are merged on `main`
+but are not part of 0.4.0.
 
 ## Contents
 
@@ -22,6 +22,7 @@ but are not part of 0.3.4.
 - [Compose](#compose)
 - [Kubernetes](#kubernetes)
 - [Linux machines](#linux-machines)
+- [Agent sandboxes (`kbx` / `kiri box`)](#agent-sandboxes-kbx--kiri-box)
 - [GPU passthrough (beta)](#gpu-passthrough-beta)
 - [USB devices (beta)](#usb-devices-beta)
 - [Persistent state](#persistent-state)
@@ -95,11 +96,11 @@ permissions:
 
 Membership of the `kiri` group is root-equivalent, as with the `docker` group.
 
-On `main` **(unreleased)**, `cri.sock` applies the same live group check as
-`docker.sock`. The daemon checks group membership on each new connection and
-closes open connections of accounts removed from the group.
+`cri.sock` applies the same live group check as `docker.sock`. The daemon checks
+group membership on each new connection and closes open connections of accounts
+removed from the group.
 
-### Hardening on `main` (unreleased)
+### Isolation hardening
 
 - **Linux cgroups**: agent recovery inside a delegated cgroup keeps the parent
   cgroup's resource limits, and parent cgroup recreation preserves strict
@@ -135,23 +136,24 @@ On macOS, containers run in one Linux VM. Kiri has two VM backends:
 | `hvf` | Hypervisor.framework, with Kiri's own virtual machine monitor | Apple silicon and macOS 15 or later (hardware GICv3) |
 | `vz` | Apple Virtualization.framework | Any supported Mac |
 
-In 0.3.4, `vz` is the default and `hvf` is opt-in through `KIRI_VMM=hvf`.
-
-On `main` **(unreleased)**, the default setting is `auto`. It selects `hvf` when
-the Mac supports it. It selects `vz` on Intel Macs, on macOS versions earlier than
-15, and when nested virtualization is enabled. A saved `hvf` setting falls back to
-`vz` on an unsupported Mac.
+The default setting is `auto`. It selects `hvf` when the Mac supports it. It
+selects `vz` on Intel Macs, on macOS versions earlier than 15, and when nested
+virtualization is enabled. A saved `hvf` setting falls back to `vz` on an
+unsupported Mac.
 
 | Capability | `hvf` | `vz` |
 |------------|-------|------|
-| amd64 containers on Apple silicon | Not supported | Supported through Rosetta |
+| amd64 containers on Apple silicon | Supported through on-demand QEMU 10.2.3 | Supported through Rosetta (faster) or on-demand QEMU |
 | Nested virtualization (`/dev/kvm`) | Not supported | Apple M3 or later, macOS 15 or later |
 | VM network | Userspace NAT (always) | macOS shared NAT by default, userspace NAT optional |
 | Memory returned to macOS | While the VM runs, and when it stops | When the VM stops |
 | Fast cores setting | Supported | No effect |
 
-**To run amd64 containers on Apple silicon, use the `vz` backend with Rosetta
-installed.** Under `hvf`, an amd64 container fails with `exec format error`:
+On `hvf`, running an `amd64`, `386`, or `arm` container or machine downloads a
+SHA-256-verified static QEMU 10.2.3 binary on first use into Kiri's app data
+directory (or reads from `KIRI_QEMU_DIR` in the daemon environment offline) and
+registers it in the guest VM's `binfmt_misc`. For faster `amd64` translation on
+Apple silicon, you can also switch to `vz` with Rosetta installed:
 
 ```sh
 softwareupdate --install-rosetta
@@ -185,11 +187,11 @@ Environment variables in the daemon's environment override the file.
 
 | Option | `vm.json` key | Environment variable | Default |
 |--------|---------------|----------------------|---------|
-| `--vmm` (unreleased) | `vmm` | `KIRI_VMM` | `auto` |
+| `--vmm` | `vmm` | `KIRI_VMM` | `auto` |
 | `--shared-nat` | `shared_nat` | `KIRI_SHARED_NAT` | `on` (`vz` only) |
 | `--userspace-nat` | `userspace_nat` | `KIRI_USERSPACE_NAT` | `off` (always on with `hvf`) |
 | `--nested-virtualization` | `nested_virtualization` | `KIRI_NESTED_VIRTUALIZATION` | `off` |
-| `--fast-cores` (unreleased) | `fast_cores` | `KIRI_FAST_CORES` | `on` (`hvf` only) |
+| `--fast-cores` | `fast_cores` | `KIRI_FAST_CORES` | `on` (`hvf` only) |
 
 Settings › Resources sets the VM's CPUs, memory, swap and disk size in the same
 file. `KIRI_CPUS`, `KIRI_MEMORY_MIB`, `KIRI_SWAP_MIB` and `KIRI_DISK_GB` override
@@ -212,6 +214,16 @@ On Linux, containers use the host's `/dev/kvm`. On Windows, set
 - The VM restarts on the next request, in about 0.15 seconds.
 - `kiri engine start | stop | restart | status [--json]` controls the engine.
   `status` does not wake a stopped VM.
+- `KIRI_AGENT_TIMEOUT_SECS` sets the daemon's fast guest-agent RPC
+  timeout (default `30`, clamped to `5..=600` seconds), read from the daemon's
+  own environment. Socket writes keep a 30-second floor (`max(30, value)`),
+  `Exec` uses twice the fast timeout capped at 600 seconds, and long calls
+  (`Run`, `send_layer`, `Ping`, `TrimDisk`) keep their 600-second timeout.
+  Read-only telemetry and file-browser calls (`StatsRequest`, `StatsQuery`,
+  `FsRead`) and periodic `SetTime` / `UsageQuery` frames fail per caller on a
+  transient timeout or 0-byte write stall without restarting the engine unless
+  the agent stays stalled for the full 600-second long-call timeout; partial
+  frame writes still disconnect immediately.
 
 ## Networking
 
@@ -219,7 +231,13 @@ On Linux, containers use the host's `/dev/kvm`. On Windows, set
   and alias, `--network host|none|container:<name>`, `network connect` and
   `network disconnect`.
 - **Published ports**: `-p` and `-P` for TCP and UDP, on all interfaces by default.
-  `-p 127.0.0.1:8080:80` restricts a port to loopback.
+  `-p 127.0.0.1:8080:80` restricts a port to loopback. Setting `"ip"` in
+  `~/.kiri/daemon.json` sets the default host bind address for ports that do not
+  name one; precedence is the binding's own address, the network's
+  `com.docker.network.bridge.host_binding_ipv4`, `daemon.json` `"ip"`, then
+  `0.0.0.0` and `::`. Unlike Docker (which applies `"ip"` only to the default
+  bridge), Kiri applies `"ip"` to user-defined bridge networks without their own
+  `host_binding_ipv4` as well.
 - **IPAM**: `--subnet`, `--gateway`, `--ip-range`, `--aux-address`, `--ip`,
   `--mac-address`. `kiri addresses set CIDR` sets the pool for new networks.
 - **DNS and hosts**: `--dns`, `--dns-search`, `--dns-option`, `--domainname`,
@@ -254,10 +272,10 @@ daemon's environment. Containers then cannot reach host loopback services throug
 `host.docker.internal`, or through the VM gateway with userspace NAT. Kiri's build
 mirror remains reachable. The daemon reads the variable once, at startup.
 
-On `main` **(unreleased)**, the setting also applies to Forge's `ADD <url>`
-instructions, URL build contexts and redirects, including requests sent through a
-proxy. Forge always refuses link-local, cloud metadata and VM gateway addresses,
-and the ports of the local domain router, whatever the setting.
+The setting also applies to Forge's `ADD <url>` instructions, URL build contexts
+and redirects, including requests sent through a proxy. Forge always refuses
+link-local, cloud metadata and VM gateway addresses, and the ports of the local
+domain router, whatever the setting.
 
 ## Local domains
 
@@ -315,22 +333,35 @@ Host folders are shared with the VM over virtiofs.
 - **Commands**: `pull`, `push`, `tag`, `save`, `load`, `history`, `search`,
   `image prune`, `system df`. `save` and `history` accept `--platform`.
 - **Credentials**: `docker login` credentials are used for pulls and pushes. Kiri
-  includes `docker-credential-osxkeychain` for the macOS Keychain and, on `main`
-  **(unreleased)**, `docker-credential-wincred` for Windows Credential Manager.
+  includes `docker-credential-osxkeychain` for the macOS Keychain and
+  `docker-credential-wincred` for Windows Credential Manager.
 - **Foreign architectures**:
-  - Apple silicon: amd64 images run through Rosetta with the `vz` backend only. See
+  - Apple silicon: `amd64` images run through Rosetta on `vz` (never shadowed
+    by QEMU) and through on-demand static QEMU 10.2.3 on `hvf` or `vz` without
+    Rosetta; `386` and `arm` images also run through on-demand QEMU. See
     [macOS VM backends](#macos-vm-backends).
-  - Intel Macs: amd64 images run natively. Images without an amd64 variant are
-    refused.
-  - Linux and WSL 2: foreign images require a registered `binfmt_misc` emulator.
+  - Intel Macs: `amd64` images run natively; `arm64`, `arm`, and `386` images
+    run through on-demand static QEMU 10.2.3 (`KIRI_QEMU_DIR` in the daemon
+    environment overrides the download cache for offline environments).
+  - Linux and WSL 2: foreign images use any host-registered `binfmt_misc`
+    emulator (Kiri does not modify the host kernel's `binfmt_misc`).
 
-### Insecure registries and mirrors
+### Insecure registries, mirrors, and `daemon.json`
 
-`~/.kiri/daemon.json` accepts Docker's `insecure-registries` and
-`registry-mirrors`. Both apply to `pull`, `push`, `login` and `build`, and changes
-take effect without a restart. Edit the file directly, or use Settings ›
-Registries or `kiri registry insecure|mirror add|remove`. Kiri does not read or
-modify Docker Desktop's `daemon.json`.
+`~/.kiri/daemon.json` accepts Docker's `insecure-registries`, `registry-mirrors`,
+`ip`, and `builder.gc.defaultKeepStorage`, as well as Kiri's
+`network-collision-avoidance`. Changes take effect without a restart. Edit the
+file directly, or use Settings › Registries or `kiri registry insecure|mirror add|remove`
+for the registry lists. Kiri does not read or modify Docker Desktop's
+`daemon.json`. Any other top-level key is preserved on save and reported as an
+unsupported-key warning in `docker info`.
+
+- **`ip`** sets the default host address (IPv4 or IPv6) for published ports that
+  omit a host IP (e.g. `"ip": "127.0.0.1"`). An explicit host address on `-p` or a
+  bridge network's `com.docker.network.bridge.host_binding_ipv4` overrides it. If
+  `"ip"` is invalid, or if `daemon.json` exists and cannot be read or parsed,
+  default-address port publishes fail closed rather than binding every interface,
+  and `docker info` reports the error in `Warnings`.
 
 - **`insecure-registries`** takes hosts (`registry.lan:5000`) or networks
   (`10.0.0.0/8`). Kiri tries HTTPS without certificate verification, then HTTP.
@@ -355,8 +386,10 @@ Kiri is stricter than Docker in these cases:
 - An HTTP token service is contacted only on the registry's own host and port.
 - Redirects from HTTPS to HTTP are followed only to listed hosts.
 
-Limits: Kiri ignores a `daemon.json` that is larger than 256 KiB or is not a
-regular file. It reads at most 256 hosts and 16 mirrors.
+Limits: Kiri rejects a `daemon.json` that is larger than 256 KiB, unreadable, a
+dangling symlink, or not a regular file (failing closed for default-address port
+publishes and reporting the problem in `docker info`). It reads at most 256
+insecure hosts and 16 mirrors.
 
 BuildKit's configuration names hosts, not networks. A registry covered only by a
 network entry is available to `docker build` after an image has been pulled from it
@@ -378,7 +411,10 @@ Settings › Network and `kiri proxy` (`status`, `set`, `system`, `off`,
 | Linux `kiri.service` and Windows (WSL 2) | `/var/lib/kiri-daemon/.kiri/proxy.json` |
 
 Changes apply without a restart. At startup the daemon logs the file path, the
-active settings without credentials, and any validation errors.
+active settings without credentials, and any validation errors. Kiri's own
+BuildKit builder fetches base images through the same proxy as `docker pull`,
+whether or not it is passed to containers; a changed proxy reaches it at the
+next build.
 
 ## Builds
 
@@ -462,21 +498,52 @@ macOS, Windows and Linux. Build pages show the same results.
 ## Linux machines
 
 `kiri machine create dev --distro ubuntu` creates a persistent Linux environment,
-and `kiri machine shell dev` opens a shell in it.
+and `kiri machine shell dev` opens a shell in it. Machines are also managed in
+the desktop **Machines** tab across macOS, Windows, and Linux.
 
-- Each machine has your user name, `sudo`, and on macOS `/Users` at the same path.
+- Each machine has your user name, `sudo`, automatic localhost port forwarding
+  for TCP ports `>= 1024`, optional SSH config entries (`kiri machine ssh-config`),
+  and on macOS `/Users` at the same path.
 - `--home local` puts your home directory on the machine's own disk instead of
-  sharing the host home (`/home/<you>` on macOS, `/var/home/<you>` on Linux).
-  File names that differ only in case stay distinct, git and builds stay off the
-  shared folder, and your host dotfiles are not loaded. `/Users` (`/home` on
-  Linux) remains mounted, the home persists across stop and start, and
-  `--home host` is the default. On Windows the machine user is `root` (`/root`
-  is already on the machine's disk).
+  sharing the host home (`/home/<you>` on macOS, `/var/home/<you>` on Linux);
+  `--home DIR` uses a chosen host folder, and `--home host` is the default.
+- `--mount HOST:GUEST[:ro|rw]`, `--docker`, `--ssh-agent`, and `kiri machine code`
+  (VS Code, Cursor, Windsurf, Zed) connect machines to your projects, Docker
+  engine, SSH keys, and editor.
+- `kiri machine clone`, `kiri machine snapshot create|list|restore|rm`,
+  `kiri machine export`, and `kiri machine import` manage checkpoints and
+  portable rootfs archives.
+- `--config` / `--cloud-init` accepts declarative YAML and `#cloud-config` files
+  (`packages`, `runcmd`, `ssh_authorized_keys`), and `kiri machine update` edits
+  CPU, memory, storage, mounts, auto-start, autoports, and feature toggles after
+  creation.
 - `--systemd` runs systemd as the machine's init process.
+- `--host-bridge` opts in to host browser and clipboard integration via a
+  dedicated `/run/host-services/host-bridge.sock` socket, installing `kiri-open`
+  (and `BROWSER=/usr/local/bin/kiri-open`), `pbcopy`, `pbpaste`, and fallback
+  `xdg-open` inside the machine. Off by default; can be toggled post-create via
+  `kiri machine update NAME --host-bridge on|off` or in machine Settings.
 - `--image` uses a custom image. If the image has a user with your UID and a home
   directory outside `/Users`, that user keeps its name and home directory.
 - `docker container prune` and `docker system prune` skip stopped machines. Use
   `kiri machine delete NAME` to remove one.
+
+## Agent sandboxes (`kbx` / `kiri box`)
+
+`kbx` (installed on `PATH` as the short alias for `kiri box`) runs isolated
+agent microVM sandboxes on macOS (Hypervisor.framework / Virtualization.framework)
+and Linux (native `/dev/kvm`), alongside in-process `kiri hive` and `kiri fleet`
+CLI commands (`kiri-node-ctl`).
+
+- **Fast boot and storage**: boots a stripped sandbox kernel (`Image-box` /
+  `bzImage-box`) and minimal sandbox initramfs (`initramfs-box.cpio`), attaches
+  flattened read-only EROFS base images over `virtio-blk` (cached under
+  `<state_dir>/sandbox-erofs/` with a 4 GiB / 32-image LRU cap and automatic
+  fallback for unsupported archives), maintains a warm pool, and quiesces
+  microVMs cleanly without teardown polling.
+- **Isolation and tooling**: includes an L7 HTTP/1.x egress proxy with host-only
+  secret injection, snapshots, workspace cloning, `kbx claude` / `kbx codex`
+  presets, and a Python SDK (`sdks/python/kiri_box`).
 
 ## GPU passthrough (beta)
 
@@ -501,9 +568,9 @@ provides:
   to an OpenAI-compatible inference server on the Mac, such as Ollama, llama.cpp or
   LM Studio. Only loopback `http://` addresses are accepted.
 
-**Linux.** `sudo kiri gpu setup` writes a CDI spec without hooks to
-`/etc/cdi/kiri-*.yaml` for NVIDIA, AMD and Intel GPUs. `--dry-run` prints it
-without writing.
+**Linux.** `sudo kiri gpu setup` writes one hook-free spec to
+`/etc/cdi/kiri-*.yaml` for NVIDIA, AMD or Intel. Use `--gpus all` or select a
+device by name, for example `--device nvidia.com/gpu=0`.
 
 **Kubernetes.** `kiri gpu dra-plugin` runs a kubelet plugin for Kubernetes 1.37
 Dynamic Resource Allocation (DRA). `kiri gpu dra-manifest` prints the matching
@@ -519,6 +586,53 @@ kiri gpu dra-manifest [--node NAME] [--driver DRIVER]
 kiri gpu test [--json]
 ```
 
+### Managing static CDI specs on Linux
+
+Each time a Docker container starts with `--gpus` or a CDI device, Kiri reads
+`/etc/cdi` then `/var/run/cdi`. Changes take effect on the next start without
+a daemon restart. Running containers keep their mounts.
+
+**Driver upgrades.** Setup follows host symlinks such as `libcuda.so.1` and
+records the versioned filename. An upgrade can remove that file. Check the new
+paths with `kiri gpu setup --dry-run`, then run `sudo kiri gpu setup`. This
+refreshes files that start with `# Managed by Kiri`. Use
+`sudo kiri gpu setup --force` only to replace a file without that marker.
+To automate refreshes, run `kiri gpu setup` as root after driver updates with
+an apt `DPkg::Post-Invoke` hook or a dnf post-transaction action, or from a
+systemd service once the GPU nodes appear at boot.
+
+**Device changes.** Rerun setup after adding or removing GPUs or changing VFIO
+bindings. Setup generates numeric device names and `all`. If you repartition a
+GPU with NVIDIA Multi-Instance GPU (MIG), have your provisioning tool or
+Kubernetes operator regenerate the hook-free spec with the new instance IDs
+and device nodes. Setup does not discover MIG instances.
+
+**Existing specs.** Kiri refuses non-empty hooks, including
+`nvidia-cdi-hook update-ldcache`. Omit `hooks` or use `hooks: null`. If
+`nvidia-ctk` wrote hooks to `/etc/cdi/nvidia.yaml`, move that file out of the
+search directories before running setup. Kiri reads files in filename order.
+The last spec for a `kind` replaces the whole earlier spec, so check
+`/var/run/cdi` too.
+
+**Library lookup.** For NVIDIA, setup mounts the driver libraries it finds
+read-only under their usual names in `/usr/lib/x86_64-linux-gnu` or
+`/usr/lib/aarch64-linux-gnu`. CUDA images that search these paths can load them
+directly. For AMD and Intel, setup supplies device nodes. Use images with the
+required ROCm or Vulkan libraries.
+
+Setup leaves `LD_LIBRARY_PATH` unchanged. Kiri runs no `ldconfig` hook. If the
+image searches other paths, use a custom spec to mount each library in one of
+the image's default search directories. This also works for setuid programs
+when glibc ignores `LD_LIBRARY_PATH` in secure execution mode.
+
+**Workload profiles.** Kiri does not select mounts from
+`NVIDIA_DRIVER_CAPABILITIES` or enforce `NVIDIA_REQUIRE_CUDA`. Check driver
+compatibility separately. In one custom spec such as `/etc/cdi/profiles.yaml`,
+define `compute` and `graphics` devices under `kind: example.com/gpu`. Give each
+device the nodes and library mounts it needs in its own `containerEdits`.
+Select one with `--device example.com/gpu=compute` or
+`--device example.com/gpu=graphics`.
+
 ## USB devices (beta)
 
 The USB tab and `kiri usb attach DEVICE` attach a host USB device, such as a serial
@@ -530,8 +644,8 @@ after a board reset or system sleep.
 
 ## Persistent state
 
-On `main` **(unreleased)**, Kiri stores its metadata in two embedded
-[redb](https://github.com/cberner/redb) databases, both created with mode `0600`:
+Kiri stores its metadata in two embedded [redb](https://github.com/cberner/redb)
+databases, both created with mode `0600`:
 
 | Database | Location | Contents | Replaces |
 |----------|----------|----------|----------|
@@ -553,13 +667,17 @@ Settings remain in JSON files, such as `vm.json`, `gpu.json`, `proxy.json` and
 
 ## Desktop application
 
-- **Views**: containers, images, volumes, networks and builds, with Compose projects
-  grouped. Start, stop, restart or remove a project as a unit.
-- **Container pages**: details, live logs with search and level filters, a terminal,
-  and a file browser with preview and download. On macOS the file browser can also
+- **Views**: containers, images, volumes, networks, builds, and Linux machines,
+  with Compose projects grouped and a Table or Split layout. Start, stop, restart
+  or remove a project as a unit.
+- **Container and machine pages**: details, live logs with search and level
+  filters, an interactive xterm.js PTY terminal, ports, snapshots (machines), and
+  a file browser with preview and download. On macOS the file browser can also
   open Finder.
-- **Settings**: appearance, startup at sign-in, engine shutdown on quit, VM
-  resources, networking, domains, registries, builds, storage and GPU.
+- **Themes & Settings**: System, Dark, Grey, and Light themes, Liquid Glass
+  chrome on macOS 26+, font-size steppers, and carded Settings covering General,
+  Appearance, VM resources, networking, domains, registries, builds, storage,
+  Kubernetes, and GPU.
 - **Menu bar and tray**: shows the engine state and running containers, with start
   and stop controls. Kiri keeps running here after its window closes. A setting
   controls whether the hidden window's page stays in memory.
@@ -689,10 +807,14 @@ then restart Kiri:
 
 ## Known issues
 
-### amd64 containers fail with `exec format error` on Apple silicon
+### amd64 or arm64 containers fail to download QEMU or run slowly under `hvf`
 
-The `hvf` backend does not support Rosetta. Select the `vz` backend and install
-Rosetta, as described in [macOS VM backends](#macos-vm-backends).
+On macOS, Kiri downloads static QEMU 10.2.3 binaries on first foreign-arch
+container or build run (verified by SHA-256). Offline hosts can set
+`KIRI_QEMU_DIR` in the daemon environment to a folder containing the static
+`qemu-*` binaries. On Apple silicon, switching to `vz` with Rosetta installed
+provides faster `amd64` translation, as described in
+[macOS VM backends](#macos-vm-backends).
 
 ### USB devices disconnect while a Mac sleeps
 

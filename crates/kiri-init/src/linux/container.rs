@@ -902,7 +902,7 @@ pub fn spawn_with_rootfs(
                 .as_ref()
                 .zip(host.mapped_root())
                 .map(|(f, (u, g))| (f.as_raw_fd(), u, g));
-            super::roots::acquire_opts_userns(
+            super::roots::acquire_opts_userns_storage(
                 paths,
                 spec.id,
                 &layers,
@@ -910,6 +910,7 @@ pub fn spawn_with_rootfs(
                 volatile_rootfs,
                 host.selinux_mount.as_deref(),
                 uns,
+                host.storage_bytes.unwrap_or(0),
             )?
         }
     };
@@ -1786,12 +1787,12 @@ pub(super) const PLAIN_UPPER: &str = "upper-plain";
 /// anything. One written under a kernel's own defaults before Kiri chose
 /// (Arch turns redirects and metacopy on) isn't, and stays readable only
 /// with those defaults.
-fn plain_upper(base: &Path, writable: bool) -> io::Result<bool> {
+fn plain_upper(base: &Path, upper: &Path, writable: bool) -> io::Result<bool> {
     let marker = base.join(PLAIN_UPPER);
     if marker.exists() {
         return Ok(true);
     }
-    if fs::read_dir(base.join("upper"))?.next().is_some() {
+    if fs::read_dir(upper)?.next().is_some() {
         // A mount that began at the same time may have marked it and
         // written into it since this one looked for the marker.
         return Ok(marker.exists());
@@ -1884,6 +1885,20 @@ pub(super) fn mount_rootfs_opts_userns(
     mount_label: Option<&str>,
     userns: Option<(RawFd, u32, u32)>,
 ) -> io::Result<PathBuf> {
+    mount_rootfs_opts_userns_storage(paths, id, image_layers, writable, volatile, mount_label, userns, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mount_rootfs_opts_userns_storage(
+    paths: &Paths,
+    id: &str,
+    image_layers: &[&str],
+    writable: bool,
+    volatile: bool,
+    mount_label: Option<&str>,
+    userns: Option<(RawFd, u32, u32)>,
+    storage_bytes: u64,
+) -> io::Result<PathBuf> {
     valid_id(id)?;
     let base = paths.containers.join(id);
     let fresh_base = !base.exists();
@@ -1893,28 +1908,68 @@ pub(super) fn mount_rootfs_opts_userns(
     {
         return Err(sys::readonly_storage_error(kind));
     }
-    let (upper, work, rootfs) = (base.join("upper"), base.join("work"), base.join("rootfs"));
+    let disk_backed = storage_bytes > 0 || base.join(super::volmount::CONTAINER_DISK_IMAGE).is_file();
+    let (upper, work, rootfs) = if disk_backed {
+        let disk_mp = super::volmount::ensure_container_disk(&base, storage_bytes)?;
+        (disk_mp.join("upper"), disk_mp.join("work"), base.join("rootfs"))
+    } else {
+        (base.join("upper"), base.join("work"), base.join("rootfs"))
+    };
+    let fresh_upper = fresh_base || (disk_backed && !upper.exists());
+    let res = mount_rootfs_overlay(
+        paths,
+        &base,
+        &upper,
+        &work,
+        &rootfs,
+        fresh_upper,
+        image_layers,
+        writable,
+        volatile,
+        mount_label,
+        userns,
+    );
+    if res.is_err() && disk_backed {
+        let _ = super::volmount::unmount_container_disk(&base);
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mount_rootfs_overlay(
+    paths: &Paths,
+    base: &Path,
+    upper: &Path,
+    work: &Path,
+    rootfs: &Path,
+    fresh_base: bool,
+    image_layers: &[&str],
+    writable: bool,
+    volatile: bool,
+    mount_label: Option<&str>,
+    userns: Option<(RawFd, u32, u32)>,
+) -> io::Result<PathBuf> {
     if fresh_base {
-        for d in [&upper, &work, &rootfs] {
-            fs::create_dir_all(d).map_err(|e| map_rofs_error(&base, writable, e))?;
+        for d in [upper, work, rootfs] {
+            fs::create_dir_all(d).map_err(|e| map_rofs_error(base, writable, e))?;
         }
     } else {
-        let _ = sys::umount_lazy(&rootfs);
+        let _ = sys::umount_lazy(rootfs);
         let _ = sys::umount_lazy(&base.join("id-layers"));
-        for d in [&upper, &work, &rootfs] {
+        for d in [upper, work, rootfs] {
             if !d.is_dir() {
-                fs::create_dir_all(d).map_err(|e| map_rofs_error(&base, writable, e))?;
+                fs::create_dir_all(d).map_err(|e| map_rofs_error(base, writable, e))?;
             }
         }
     }
     let id_layers_prefix = if let Some((ufd, uid0, gid0)) = userns {
         let id_layers = base.join("id-layers");
-        fs::create_dir_all(&id_layers).map_err(|e| map_rofs_error(&base, writable, e))?;
+        fs::create_dir_all(&id_layers).map_err(|e| map_rofs_error(base, writable, e))?;
         let src_c = sys::cstr(&paths.layers)?;
         let dst_c = sys::cstr(&id_layers)?;
         sys::mount_idmap(&src_c, &dst_c, ufd, false)?;
         if fresh_base {
-            for d in [&upper, &work] {
+            for d in [upper, work] {
                 if let Ok(dc) = sys::cstr(d) {
                     // SAFETY: valid NUL-terminated path; chowns empty container upper/work to mapped root.
                     unsafe { libc::lchown(dc.as_ptr(), uid0, gid0) };
@@ -1960,7 +2015,7 @@ pub(super) fn mount_rootfs_opts_userns(
     if lower.is_empty() {
         let empty = base.join("empty");
         if !empty.is_dir() {
-            fs::create_dir_all(&empty).map_err(|e| map_rofs_error(&base, writable, e))?;
+            fs::create_dir_all(&empty).map_err(|e| map_rofs_error(base, writable, e))?;
         }
         lower.push(empty.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "container folder is not UTF-8"))?.to_owned());
     }
@@ -1968,19 +2023,19 @@ pub(super) fn mount_rootfs_opts_userns(
         match fs::write(base.join(PLAIN_UPPER), b"") {
             Ok(()) => true,
             Err(e) if !writable && e.raw_os_error() == Some(libc::EROFS) => true,
-            Err(e) => return Err(map_rofs_error(&base, writable, e)),
+            Err(e) => return Err(map_rofs_error(base, writable, e)),
         }
     } else {
-        plain_upper(&base, writable).map_err(|e| map_rofs_error(&base, writable, e))?
+        plain_upper(base, upper, writable).map_err(|e| map_rofs_error(base, writable, e))?
     };
     let base_rest = format!(",upperdir={},workdir={},{}", upper.display(), work.display(), overlay_features(plain));
     let rest = super::selinux::append_context(&base_rest, mount_label);
     let reset_work = || -> io::Result<()> {
-        let _ = super::rmtree::remove_all(&work);
-        fs::create_dir_all(&work).map_err(|e| map_rofs_error(&base, writable, e))
+        let _ = super::rmtree::remove_all(work);
+        fs::create_dir_all(work).map_err(|e| map_rofs_error(base, writable, e))
     };
     let mount_plain = |opts_rest: &str| -> io::Result<()> {
-        match sys::mount_overlay(&rootfs, &lower, opts_rest, 0) {
+        match sys::mount_overlay(rootfs, &lower, opts_rest, 0) {
             Ok(()) => Ok(()),
             Err(e)
                 if mount_label.is_some()
@@ -1988,15 +2043,15 @@ pub(super) fn mount_rootfs_opts_userns(
                     && !super::selinux::is_enforcing() =>
             {
                 reset_work()?;
-                sys::mount_overlay(&rootfs, &lower, &base_rest, 0).map_err(|e2| map_rofs_error(&base, writable, e2))
+                sys::mount_overlay(rootfs, &lower, &base_rest, 0).map_err(|e2| map_rofs_error(base, writable, e2))
             }
-            Err(e) => Err(map_rofs_error(&base, writable, e)),
+            Err(e) => Err(map_rofs_error(base, writable, e)),
         }
     };
     let use_volatile = volatile && writable && fresh_base && VOLATILE_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed);
     if use_volatile {
         let vrest = format!("{rest},volatile");
-        if let Err(e) = sys::mount_overlay(&rootfs, &lower, &vrest, 0) {
+        if let Err(e) = sys::mount_overlay(rootfs, &lower, &vrest, 0) {
             if (e.kind() == io::ErrorKind::InvalidInput || e.raw_os_error() == Some(libc::EINVAL)) && mount_label.is_none() {
                 VOLATILE_SUPPORTED.store(false, std::sync::atomic::Ordering::Relaxed);
             }
@@ -2010,20 +2065,20 @@ pub(super) fn mount_rootfs_opts_userns(
         let ro_err = if fresh_base {
             // `create_dir_all` already verified `base` is writable; one `statvfs`
             // on `rootfs` catches overlayfs's silent read-only fallback (#768).
-            if sys::is_statvfs_readonly(&rootfs).unwrap_or(false) {
-                ensure_writable_rootfs(&base, &rootfs).err()
+            if sys::is_statvfs_readonly(rootfs).unwrap_or(false) {
+                ensure_writable_rootfs(base, rootfs).err()
             } else {
                 None
             }
         } else {
-            ensure_writable_rootfs(&base, &rootfs).err()
+            ensure_writable_rootfs(base, rootfs).err()
         };
         if let Some(e) = ro_err {
-            super::roots::unmount(&rootfs);
+            super::roots::unmount(rootfs);
             return Err(e);
         }
     }
-    Ok(rootfs)
+    Ok(rootfs.to_path_buf())
 }
 
 /// One of a running container's namespaces, for an exec to join. The error
@@ -2625,6 +2680,7 @@ pub fn sweep(paths: &Paths, cgroup: &std::path::Path) {
                 break;
             }
         }
+        let _ = super::volmount::unmount_container_disk(&paths.containers.join(id));
         // systemd removes a stopped service's cgroups (#230), so this runs
         // whether or not the container's cgroup is still there.
         let run_dir = paths.run_dir.join(id);
@@ -2655,7 +2711,10 @@ pub fn sweep(paths: &Paths, cgroup: &std::path::Path) {
     }
     // Detach any loopback ext4 image mounted for `kiri-k8s` on a ZFS host so
     // the filesystem flushes cleanly and no orphan loop mount remains.
-    super::volmount::release_k8s_ext4_if_mounted();
+    // Never touch `/var/lib/kiri` host mounts from isolated `--box` agents.
+    if !super::agent::is_box_mode() {
+        super::volmount::release_k8s_ext4_if_mounted();
+    }
 }
 
 /// Kills and removes a single container cgroup directory (used by startup sweep
@@ -3558,15 +3617,30 @@ pub(super) fn check_vm_mount_source_resolved_for(
         return Err(deny("indirect mount of /mnt/mac is not permitted"));
     }
     if from_mac {
-        let allowed = [
-            mnt_mac.join("Users"),
-            mnt_mac.join("Volumes"),
-            mnt_mac.join("private"),
-            mnt_mac.join("opt"),
-            mnt_mac.join("usr-local"),
-        ];
-        if !allowed.iter().any(|dir| resolved == *dir || resolved.starts_with(dir)) {
-            return Err(deny("mount source escapes shared Mac directories"));
+        if super::agent::booted_as_box() {
+            // Sandbox VMs share only explicit per-box host folders (`m0`, `m1`, ...)
+            // and an optional read-only CA folder (`ca`) under `/mnt/mac/`.
+            let sub = resolved.strip_prefix(&mnt_mac).ok().and_then(|p| p.components().next());
+            let ok = sub.and_then(|c| c.as_os_str().to_str()).is_some_and(|name| {
+                name == "ca"
+                    || name
+                        .strip_prefix('m')
+                        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            });
+            if !ok {
+                return Err(deny("mount source escapes sandbox shared directories"));
+            }
+        } else {
+            let allowed = [
+                mnt_mac.join("Users"),
+                mnt_mac.join("Volumes"),
+                mnt_mac.join("private"),
+                mnt_mac.join("opt"),
+                mnt_mac.join("usr-local"),
+            ];
+            if !allowed.iter().any(|dir| resolved == *dir || resolved.starts_with(dir)) {
+                return Err(deny("mount source escapes shared Mac directories"));
+            }
         }
     }
     Ok(())
@@ -3811,10 +3885,15 @@ fn parse_mount_lines_opts<'a>(
                     return Err(e);
                 }
             };
-            // Canonicalize and re-validate VM bind sources up front; the setup
-            // child pins an `O_PATH | O_CLOEXEC | O_NOFOLLOW` descriptor right
-            // before `mount(2)` (after `close_range` closes parent fds).
-            let pinned_src = if !super::transport::is_host_process() && within.is_none() && subpath.is_none() && !has_driver_fields {
+            // Canonicalize and re-validate VM and sandbox bind sources up front;
+            // the setup child pins an `O_PATH | O_CLOEXEC | O_NOFOLLOW`
+            // descriptor right before `mount(2)` (after `close_range` closes parent fds).
+            // In Linux box mode, NEVER replace `src` with the canonicalized target:
+            // reject any path that is not already canonical (contains a symlink or
+            // resolves elsewhere) and pass the untouched `src` to the setup child so
+            // descriptor pinning verifies `read_link(/proc/self/fd/N) == src`.
+            let pin_bind = !super::transport::is_host_process() || super::agent::is_box_mode();
+            let pinned_src = if pin_bind && within.is_none() && subpath.is_none() && !has_driver_fields {
                 let real = match fs::canonicalize(src) {
                     Ok(p) => p,
                     Err(e) => {
@@ -3836,13 +3915,32 @@ fn parse_mount_lines_opts<'a>(
                     }
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("mount source {src}: non-UTF-8 canonical path")));
                 };
-                if let Err(e) = check_vm_mount_source_resolved(src, &real, gpu_bridge) {
-                    if let Some(path) = &loop_mount {
-                        super::volmount::release_loop(path);
+                if !super::transport::is_host_process() {
+                    if let Err(e) = check_vm_mount_source_resolved(src, &real, gpu_bridge) {
+                        if let Some(path) = &loop_mount {
+                            super::volmount::release_loop(path);
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
+                    Some(s.to_owned())
+                } else {
+                    if real == Path::new("/") {
+                        if let Some(path) = &loop_mount {
+                            super::volmount::release_loop(path);
+                        }
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to mount host '/' into a box"));
+                    }
+                    if real != Path::new(src) {
+                        if let Some(path) = &loop_mount {
+                            super::volmount::release_loop(path);
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("sandbox mount source {src} changed or contains symlink (resolved to {})", real.display()),
+                        ));
+                    }
+                    None
                 }
-                Some(s.to_owned())
             } else {
                 None
             };
@@ -4560,7 +4658,7 @@ pub(super) fn apply_mount_labeled(
     let staged = match (resolved_subpath, &m.within) {
         (Some((fd, _)), _) => Some(fd),
         (None, Some(w)) => Some(super::stepmounts::resolve_within(src_path, w)?),
-        (None, None) if !super::transport::is_host_process() => {
+        (None, None) if !super::transport::is_host_process() || super::agent::is_box_mode() => {
             // SAFETY: O_PATH|O_CLOEXEC|O_NOFOLLOW opens `src` without following symlinks.
             let raw_fd = unsafe { libc::open(src.as_ptr(), libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW) };
             if raw_fd < 0 {
@@ -4576,7 +4674,16 @@ pub(super) fn apply_mount_labeled(
             if real.to_str().is_none() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "mount source resolved to non-UTF-8 path"));
             }
-            check_vm_mount_source_resolved(src_str, &real, m.gpu_bridge)?;
+            if !super::transport::is_host_process() {
+                check_vm_mount_source_resolved(src_str, &real, m.gpu_bridge)?;
+            } else if real == Path::new("/") {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to mount host '/' into a box"));
+            } else if real != src_path {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("sandbox mount source {} changed or contains symlink (resolved to {})", src_path.display(), real.display()),
+                ));
+            }
             if m.gpu_bridge {
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
                 // SAFETY: fstat on an owned O_PATH descriptor.
@@ -7718,13 +7825,14 @@ mod tests {
     fn only_a_fresh_writable_layer_gets_plain_overlay_features() {
         let base = std::env::temp_dir().join(format!("kiri-plain-upper-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("upper")).unwrap();
-        assert!(super::plain_upper(&base, true).unwrap(), "fresh");
+        let upper = base.join("upper");
+        std::fs::create_dir_all(&upper).unwrap();
+        assert!(super::plain_upper(&base, &upper, true).unwrap(), "fresh");
         assert!(base.join(super::PLAIN_UPPER).exists());
-        std::fs::write(base.join("upper/written"), b"x").unwrap();
-        assert!(super::plain_upper(&base, true).unwrap(), "marked, then written to");
+        std::fs::write(upper.join("written"), b"x").unwrap();
+        assert!(super::plain_upper(&base, &upper, true).unwrap(), "marked, then written to");
         std::fs::remove_file(base.join(super::PLAIN_UPPER)).unwrap();
-        assert!(!super::plain_upper(&base, true).unwrap(), "written before the mark existed");
+        assert!(!super::plain_upper(&base, &upper, true).unwrap(), "written before the mark existed");
         assert!(!base.join(super::PLAIN_UPPER).exists(), "an old layer is never marked");
         assert_eq!(super::overlay_features(true), "index=off,redirect_dir=nofollow,metacopy=off");
         assert_eq!(super::overlay_features(false), "index=off");

@@ -13,6 +13,18 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1693 UI: sidebar and Settings, Compose, pods and Kubernetes each have their own icon (unreleased)
+- Fixes: no issue (Compose and Images both had the layers icon, so the folded sidebar showed the same icon twice; Settings > Kubernetes and the page that starts Kubernetes borrowed the pods' hexagon. Compose has its own icon everywhere a project shows, a pod is a box in Kubernetes' shape, and Kubernetes has its logo)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/nav-icons.js`, `tests/ui/pod-kubernetes-icons.js`
+
+### #1561 Builder: fetch base images through the proxy `docker pull` uses (unreleased)
+- Fixes: #1531 (Kiri's BuildKit builder got the proxy only with "Pass to containers" on, so behind a proxy `docker pull` worked and `docker build` timed out on the base image; the builder now gets it at each start, with Kiri's mirror in `NO_PROXY`, and an idle one restarts at the next build when the proxy has changed)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/daemon/proxy.rs::the_builder_gets_the_proxy_pulls_use_when_it_can_reach_it`
+
 ### #1648 UI: Plugins, adding a plugin shows it is still working, and a slow download finishes (unreleased)
 - Fixes: no issue (nothing moved in the box while a plugin downloaded or started; a download still arriving was cut off after 30 seconds, and the macOS and Linux windows stopped waiting for the engine after two minutes)
 - Caused: none known

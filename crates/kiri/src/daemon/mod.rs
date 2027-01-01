@@ -5,7 +5,7 @@
 #[cfg(target_os = "linux")]
 pub mod access;
 mod api;
-mod apparmor;
+pub(crate) mod apparmor;
 pub(crate) mod binds;
 #[cfg(target_os = "linux")]
 mod bindstage;
@@ -18,7 +18,7 @@ mod caller;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod cgroups;
 pub(crate) mod cni;
-mod containerd;
+pub(crate) mod containerd;
 pub(crate) mod cri;
 mod daemon_json;
 pub mod dns;
@@ -35,6 +35,7 @@ pub(crate) mod gpu_bridge;
 mod ingest;
 mod grpc;
 mod health;
+pub(crate) mod hostbridge;
 mod hostetc;
 // A Windows host's roots, for the engine in WSL.
 #[cfg(any(target_os = "linux", test))]
@@ -64,6 +65,7 @@ pub mod peer;
 pub(crate) mod pool;
 pub(crate) mod ports;
 mod pulls;
+pub(crate) mod qemu;
 pub(crate) mod rofs;
 mod seccomp;
 mod seccomp_names;
@@ -76,7 +78,7 @@ mod treecopy;
 #[cfg(target_os = "macos")]
 mod usb;
 mod vmcpu;
-mod vmlink;
+pub(crate) mod vmlink;
 pub(crate) mod vmnet;
 mod volumes;
 #[cfg(target_os = "macos")]
@@ -243,6 +245,8 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         std::process::exit(crate::node::EX_CONFIG);
     }
     let t0 = Instant::now();
+    #[cfg(target_os = "macos")]
+    crate::setup::ensure_cred_helper_installed();
     raise_open_files();
     engine::sync_vmm_config();
     // SIGINT/SIGTERM shut down cleanly: power the guest off, remove the socket.
@@ -1443,11 +1447,8 @@ impl WslSockets {
         }
         if self.base.exists() {
             let cfg_path = self.base.join("config.json");
-            let tmp_path = self.base.join("config.json.tmp");
-            let data = serde_json::to_vec(&WslConfigFile { distros: distros.to_vec() }).unwrap_or_default();
-            if std::fs::write(&tmp_path, data).is_ok() {
-                let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-                let _ = std::fs::rename(&tmp_path, &cfg_path);
+            if let Ok(data) = serde_json::to_vec(&WslConfigFile { distros: distros.to_vec() }) {
+                let _ = kiri_image::jsonfile::replace(&cfg_path, &data, kiri_image::jsonfile::Durable::Now);
             }
         }
         Ok(())

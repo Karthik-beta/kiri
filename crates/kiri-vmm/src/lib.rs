@@ -13,6 +13,9 @@ use std::path::PathBuf;
 pub struct ShareDir {
     pub name: String,
     pub dir: PathBuf,
+    /// When true, the hypervisor/virtiofs layer rejects all mutations
+    /// (`EROFS`) for any file or directory under this share.
+    pub read_only: bool,
 }
 
 /// The host directories shared with the guest, under one virtiofs tag.
@@ -62,12 +65,15 @@ mod apple;
 #[cfg(target_os = "macos")]
 pub use apple::*;
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux"))]
 pub mod hvf;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", all(test, target_os = "macos", target_arch = "aarch64")))]
+pub mod kvm;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod qos;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod usernet;
 
 #[cfg(any(target_os = "linux", all(test, unix)))]

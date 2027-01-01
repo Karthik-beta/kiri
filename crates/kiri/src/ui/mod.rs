@@ -60,6 +60,7 @@ mod k8s;
 mod lastlogs;
 mod storage_prune;
 mod logins;
+mod machines;
 mod weblogin;
 mod needs;
 mod sharing;
@@ -390,6 +391,10 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
                     // Refused to start (a port taken): the container's page says why.
                     if let (Err(e), "start") = (&result, action.as_str()) {
                         emit(serde_json::json!({"type": "startfailed", "id": id, "error": e.to_string()}).to_string());
+                    } else if let (Err(e), "remove") = (&result, action.as_str()) {
+                        emit(serde_json::json!({"type": "removefailed", "id": id, "error": e.to_string()}).to_string());
+                    } else if result.is_ok() && matches!(action.as_str(), "start" | "restart" | "remove" | "rename") {
+                        machines::sync_ssh_config_if_enabled();
                     }
                     act(&action, result);
                 });
@@ -1185,6 +1190,7 @@ fn trf(en: &str, vars: &[(&str, &dyn std::fmt::Display)]) -> String {
 /// asks for what it needs again when it next loads.
 fn page_gone() {
     term::handle("closeall", "", &serde_json::Value::Null, emit);
+    detail::cterm_close_all();
     detail::stop_logs();
     detail::stop_stats();
     k8s::stop_logs();
@@ -1329,7 +1335,11 @@ fn valid_layout_pref(name: &str, value: &serde_json::Value) -> bool {
     match name {
         "listLayout" => matches!(value.as_str(), Some("table" | "split")),
         "listLayoutSeen" => value.is_boolean(),
-        "drawerWidth" | "splitLeftWidth" => {
+        "macGlass" | "sideK8s" | "sideMachines" | "sideUsb" => value.is_null() || value.is_boolean(),
+        "glassStrength" => {
+            value.is_null() || value.as_f64().is_some_and(|n| n.is_finite() && (0.0..=100.0).contains(&n))
+        }
+        "drawerWidth" | "splitLeftWidth" | "fontSize" | "monoSize" | "logSize" => {
             value.is_null() || value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
         }
         _ => true,
@@ -1337,7 +1347,7 @@ fn valid_layout_pref(name: &str, value: &serde_json::Value) -> bool {
 }
 
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "monoSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "macGlass" | "glassStrength" | "sideK8s" | "sideMachines" | "sideUsb" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
         return;
     }
     if !valid_layout_pref(name, &value) {
@@ -2862,9 +2872,12 @@ fn toast(kind: &str, text: &str) -> String {
 /// The docker CLI, pointed at Kiri's engine whatever context is chosen, for
 /// Compose in the window.
 fn compose_cli() -> io::Result<std::process::Command> {
+    #[cfg(target_os = "macos")]
+    crate::setup::ensure_cred_helper_installed();
     let docker = client::docker_cli().ok_or_else(|| io::Error::other("no docker CLI found"))?;
     let mut cmd = std::process::Command::new(docker);
     cmd.env("DOCKER_HOST", format!("unix://{}", client::socket()?.display())).env_remove("DOCKER_CONTEXT");
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     Ok(cmd)
 }
 
@@ -3306,6 +3319,44 @@ mod tests {
         );
         super::set_pref("drawerWidth", serde_json::Value::Null);
         assert!(super::prefs()["drawerWidth"].is_null());
+        super::set_pref("fontSize", 6.into());
+        super::set_pref("monoSize", 10.into());
+        super::set_pref("logSize", 8.into());
+        let p = super::prefs();
+        assert_eq!(
+            (p["fontSize"].as_u64(), p["monoSize"].as_u64(), p["logSize"].as_u64()),
+            (Some(6), Some(10), Some(8))
+        );
+        super::set_pref("fontSize", 0.into());
+        super::set_pref("monoSize", (-4).into());
+        super::set_pref("logSize", "big".into());
+        let p = super::prefs();
+        assert_eq!(
+            (p["fontSize"].as_u64(), p["monoSize"].as_u64(), p["logSize"].as_u64()),
+            (Some(6), Some(10), Some(8))
+        );
+        super::set_pref("theme", "grey".into());
+        super::set_pref("macGlass", true.into());
+        super::set_pref("glassStrength", 35.into());
+        super::set_pref("sideK8s", true.into());
+        super::set_pref("sideMachines", false.into());
+        super::set_pref("sideUsb", false.into());
+        let p = super::prefs();
+        assert_eq!(
+            (
+                p["theme"].as_str(),
+                p["macGlass"].as_bool(),
+                p["glassStrength"].as_u64(),
+                p["sideK8s"].as_bool(),
+                p["sideMachines"].as_bool(),
+                p["sideUsb"].as_bool(),
+            ),
+            (Some("grey"), Some(true), Some(35), Some(true), Some(false), Some(false))
+        );
+        super::set_pref("glassStrength", 150.into());
+        super::set_pref("sideMachines", "no".into());
+        let p = super::prefs();
+        assert_eq!((p["glassStrength"].as_u64(), p["sideMachines"].as_bool()), (Some(35), Some(false)));
         #[cfg(target_os = "macos")]
         {
             super::save_last_seen(1_800_000_000_000);
@@ -3698,7 +3749,7 @@ fn ready_background(tx: &Sender<Cmd>, autostart: bool) {
         std::thread::sleep(Duration::from_secs(3));
         fonts_event();
     });
-    emit(serde_json::json!({"type": "prefs", "prefs": prefs()}).to_string());
+    emit(serde_json::json!({"type": "prefs", "prefs": prefs(), "glassCapable": window::glass_capable()}).to_string());
     sync_update_auto_pref();
     // KIRI_STAR_PROMPT (star.rs) asks for a star now, asked before or not (for testing).
     if let Some(hook) = crate::star::hook() {
@@ -3903,6 +3954,9 @@ fn handle_with(
             if msg.name == "theme" {
                 window::set_appearance(msg.value.as_str().unwrap_or("system"));
             }
+            if msg.name == "macGlass" {
+                window::set_glass(msg.value.as_bool().unwrap_or(false));
+            }
             let start_login = (msg.name == "startAtLogin").then(|| msg.value.as_bool()).flatten();
             set_pref(&msg.name, msg.value);
             if let Some(on) = start_login {
@@ -3911,7 +3965,7 @@ fn handle_with(
                         diag::warn!("could not change start at sign-in", on = on, error = e);
                         set_pref("startAtLogin", (!on).into());
                         emit(notice("error", &e.to_string()));
-                        emit(serde_json::json!({"type": "prefs", "prefs": prefs()}).to_string());
+                        emit(serde_json::json!({"type": "prefs", "prefs": prefs(), "glassCapable": window::glass_capable()}).to_string());
                     }
                 });
             }
@@ -4041,6 +4095,10 @@ fn handle_with(
         }
         "share" => {
             sharing::open_cmd(msg.name, &msg.value);
+            Ok(())
+        }
+        "machineshare" => {
+            sharing::open_machine_cmd(msg.name, &msg.value);
             Ok(())
         }
         // A Kubernetes service or pod: value {ip, port, label, name?, auth?}.
@@ -4494,6 +4552,44 @@ fn handle_with(
             weblogin::handle(&msg.cmd, msg.name, &msg.value, emit, ensure_daemon, term::captured);
             Ok(())
         }
+        // Machines: host metadata, create with progress, live update/rename, native pickers, shell.
+        _ if machines::is_machine_cmd(&msg.cmd) => {
+            let tx_ref = tx.clone();
+            machines::handle(&msg.cmd, &msg.value, emit, move || {
+                let _ = tx_ref.send(Cmd::Refresh);
+            });
+            Ok(())
+        }
+        "machinepickfolder" => {
+            window::pick_folder("Choose a folder", |path| machines::picked_folder(path, emit));
+            Ok(())
+        }
+        "machinepickfile" => {
+            window::pick_image_file("Choose an image file", |path| machines::picked_file(path, emit));
+            Ok(())
+        }
+        "machinepickscript" => {
+            window::pick_script_file("Choose a setup script", |path| machines::picked_script(path, emit));
+            Ok(())
+        }
+        "machinepickconfig" => {
+            window::pick_config_file("Import machine config", |path| machines::picked_config(path, emit));
+            Ok(())
+        }
+        "machinepicksave" => {
+            let def = machines::sanitize_export_filename(msg.value["defaultName"].as_str().unwrap_or("machine.tar.gz"));
+            window::pick_save_file("Export machine archive", &def, |path| machines::picked_save(path, emit));
+            Ok(())
+        }
+        "machineterminal" => {
+            let name = msg.name;
+            std::thread::spawn(move || {
+                if let Err(e) = detail::machine_terminal(&name) {
+                    emit(notice("error", &trf("Could not open Terminal: {error}", &[("error", &e)])));
+                }
+            });
+            Ok(())
+        }
         // Compose: projects, a project's file, what Apply would do, Apply, logs.
         _ if compose::is_compose_cmd(&msg.cmd) => {
             compose::handle(&msg.cmd, msg.name, &msg.value, compose_cli, compose_store, emit);
@@ -4524,8 +4620,8 @@ fn handle_with(
             detail::stop_stats();
             Ok(())
         }
-        "exec" => {
-            detail::exec(msg.id, msg.path);
+        "cterm" => {
+            detail::cterm_handle(&msg.name, &msg.id, &msg.value);
             Ok(())
         }
         "terminal" => {
